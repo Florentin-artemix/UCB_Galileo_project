@@ -1,0 +1,92 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [6 0 R 8 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Length 521 >>
+stream
+BT
+/F2 11 Tf
+56 785 Td
+(GALILEO ARCHIVE ACADEMIQUE - Page 1 - Page de garde) Tj
+/F1 10.5 Tf
+0 -28 Td
+/F2 12 Tf
+(TITRE : Analyse des donn\351es exp\351rimentales) Tj
+0 -18 Td
+/F1 10.5 Tf
+(TYPE DE TRAVAIL : M\351moire) Tj
+0 -18 Td
+/F1 10.5 Tf
+(AUTEUR : Dr. Olivier M.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(PROMOTEUR : Prof. Henri N.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(FACULTE : Facult\351 des Sciences) Tj
+0 -18 Td
+/F1 10.5 Tf
+(DEPARTEMENT : Math\351matiques & Data Science) Tj
+0 -18 Td
+/F1 10.5 Tf
+(ANNEE ACADEMIQUE : 2024-2025) Tj
+0 -18 Td
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 5 0 R >>
+endobj
+7 0 obj
+<< /Length 640 >>
+stream
+BT
+/F2 11 Tf
+56 785 Td
+(GALILEO ARCHIVE ACADEMIQUE - Page 2 - Chapitre 1 - Nettoyage, Normalit\351 et Tests Statistiques) Tj
+/F1 10.5 Tf
+0 -28 Td
+/F2 12 Tf
+(CHAPITRE 1 : NETTOYAGE, NORMALITE ET TESTS STATISTIQUES) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Avant tout test d hypoth\350se, la distribution des r\351sidus doit \352tre v\351rifi\351e par le test de Shapiro-Wilk.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Lorsque l hypoth\350se de normalit\351 est rejet\351e \(p < 0.05\), les tests non param\351triques tels que) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Mann-Whitney ou Kruskal-Wallis doivent \352tre privil\351gi\351s afin d \351viter les biais d estimation.) Tj
+0 -18 Td
+ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 7 0 R >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000121 00000 n 
+0000000218 00000 n 
+0000000320 00000 n 
+0000000892 00000 n 
+0000001028 00000 n 
+0000001719 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R >>
+startxref
+1855
+%%EOF

@@ -1,0 +1,180 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [6 0 R 8 0 R 10 0 R 12 0 R] /Count 4 >>
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<< /Length 809 >>
+stream
+BT
+/F2 11 Tf
+56 785 Td
+(GALILEO ARCHIVE ACADEMIQUE - Page 1 - Page de garde & M\351tadonn\351es) Tj
+/F1 10.5 Tf
+0 -28 Td
+/F2 12 Tf
+(TITRE : Introduction aux syst\350mes distribu\351s) Tj
+0 -18 Td
+/F1 10.5 Tf
+(TYPE DE TRAVAIL : Travail de fin de cycle \(TFC\)) Tj
+0 -18 Td
+/F1 10.5 Tf
+(AUTEUR : Jean-Baptiste M.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(DIRECTEUR / PROMOTEUR : Prof. Emmanuel K.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(FACULTE : Facult\351 des Sciences) Tj
+0 -18 Td
+/F1 10.5 Tf
+(FILIERE / DEPARTEMENT : Informatique) Tj
+0 -18 Td
+/F1 10.5 Tf
+(ANNEE ACADEMIQUE : 2024-2025) Tj
+0 -18 Td
+/F1 10.5 Tf
+(RESUME : Ce travail pr\351sente les principes fondamentaux des syst\350mes distribu\351s,) Tj
+0 -18 Td
+/F1 10.5 Tf
+(leurs architectures, leurs m\351canismes de communication et leurs enjeux de disponibilit\351.) Tj
+0 -18 Td
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 5 0 R >>
+endobj
+7 0 obj
+<< /Length 950 >>
+stream
+BT
+/F2 11 Tf
+56 785 Td
+(GALILEO ARCHIVE ACADEMIQUE - Page 2 - Chapitre 1 - Architectures et Mod\350les de Communication) Tj
+/F1 10.5 Tf
+0 -28 Td
+/F2 12 Tf
+(CHAPITRE 1 : ARCHITECTURES ET MODELES DE COMMUNICATION) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Un syst\350me distribu\351 est un ensemble de noeuds autonomes interconnect\351s par un r\351seau) Tj
+0 -18 Td
+/F1 10.5 Tf
+(qui apparaissent aux utilisateurs comme un syst\350me unique et coh\351rent.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(On distingue trois grandes architectures : les architectures client-serveur multi-niveaux,) Tj
+0 -18 Td
+/F1 10.5 Tf
+(les architectures pair-\340-pair \(P2P\) d\351centralis\351es et les architectures orient\351es microservices.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Les m\351canismes de communication reposent sur les appels de proc\351dures \340 distance \(RPC/gRPC\)) Tj
+0 -18 Td
+/F1 10.5 Tf
+(ainsi que sur les files de messages asynchrones garantissant le d\351couplage temporel.) Tj
+0 -18 Td
+ET
+endstream
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 7 0 R >>
+endobj
+9 0 obj
+<< /Length 1007 >>
+stream
+BT
+/F2 11 Tf
+56 785 Td
+(GALILEO ARCHIVE ACADEMIQUE - Page 3 - Chapitre 2 - Horloges Logiques, Consensus et Th\351or\350me CAP) Tj
+/F1 10.5 Tf
+0 -28 Td
+/F2 12 Tf
+(CHAPITRE 2 : HORLOGES LOGIQUES, CONSENSUS ET THEOREME CAP) Tj
+0 -18 Td
+/F1 10.5 Tf
+(En l absence d une horloge physique globale parfaitement synchronis\351e, les horloges logiques) Tj
+0 -18 Td
+/F1 10.5 Tf
+(de Lamport et les horloges vectorielles permettent d ordonner partiellement les \351v\351nements.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Le th\351or\350me CAP d\351montre qu en pr\351sence d un partitionnement r\351seau \(P\), un syst\350me distribu\351) Tj
+0 -18 Td
+/F1 10.5 Tf
+(doit arbitrer entre la coh\351rence forte \(Consistency\) et la disponibilit\351 imm\351diate \(Availability\).) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Les algorithmes de consensus Raft et Paxos assurent la r\351plication fiable d une machine \340 \351tats) Tj
+0 -18 Td
+/F1 10.5 Tf
+(tant qu une majorit\351 stricte de noeuds \(quorum N/2 + 1\) demeure op\351rationnelle.) Tj
+0 -18 Td
+ET
+endstream
+endobj
+10 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 9 0 R >>
+endobj
+11 0 obj
+<< /Length 834 >>
+stream
+BT
+/F2 11 Tf
+56 785 Td
+(GALILEO ARCHIVE ACADEMIQUE - Page 4 - Chapitre 3 - Application aux Infrastructures Universitaires) Tj
+/F1 10.5 Tf
+0 -28 Td
+/F2 12 Tf
+(CHAPITRE 3 : APPLICATION AUX INFRASTRUCTURES UNIVERSITAIRES DE BUKAVU) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Dans un contexte de connectivit\351 intermittente entre campus universitaires,) Tj
+0 -18 Td
+/F1 10.5 Tf
+(nous proposons une architecture hybride combinant un cache local r\351pliqu\351 et une synchronisation) Tj
+0 -18 Td
+/F1 10.5 Tf
+(diff\351r\351e bas\351e sur des journaux d \351v\351nements immuables.) Tj
+0 -18 Td
+/F1 10.5 Tf
+(Les tests exp\351rimentaux men\351s sur 5 noeuds locaux montrent une disponibilit\351 de 99,4 pourcent) Tj
+0 -18 Td
+/F1 10.5 Tf
+(et un temps moyen de resynchronisation inf\351rieur \340 1,8 seconde apr\350s r\351tablissement du lien.) Tj
+0 -18 Td
+ET
+endstream
+endobj
+12 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents 11 0 R >>
+endobj
+xref
+0 13
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000135 00000 n 
+0000000232 00000 n 
+0000000334 00000 n 
+0000001194 00000 n 
+0000001330 00000 n 
+0000002331 00000 n 
+0000002467 00000 n 
+0000003526 00000 n 
+0000003663 00000 n 
+0000004549 00000 n 
+trailer
+<< /Size 13 /Root 1 0 R >>
+startxref
+4687
+%%EOF
