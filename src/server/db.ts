@@ -75,6 +75,7 @@ export function initDatabase() {
       last_name TEXT NOT NULL,
       institution TEXT,
       faculty TEXT,
+      matricule TEXT,
       status TEXT NOT NULL DEFAULT 'ACTIVE',
       is_demo INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL,
@@ -331,6 +332,29 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_publication_pages_pub ON publication_pages(publication_id, page_number);
     CREATE INDEX IF NOT EXISTS idx_conversations_user ON conversations(user_id);
     CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
+  `);
+
+  // Idempotent migration: ensure matricule column exists on pre-existing databases
+  const userColumns = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
+  if (!userColumns.some((col) => col.name === 'matricule')) {
+    db.exec('ALTER TABLE users ADD COLUMN matricule TEXT');
+  }
+
+  // Unique index on users(matricule); fall back to non-unique index if legacy duplicates exist
+  try {
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_matricule_unique ON users(matricule)');
+  } catch (err) {
+    console.warn(
+      '[GALILEO][DB] Impossible de créer un index unique sur users(matricule) à cause de doublons existants ; création d’un index simple à la place.',
+      err instanceof Error ? err.message : err
+    );
+    db.exec('CREATE INDEX IF NOT EXISTS idx_users_matricule ON users(matricule)');
+  }
+
+  // Idempotent migration: switch legacy .jpg image URLs to .webp in articles and events
+  db.exec(`
+    UPDATE articles SET image_url = REPLACE(image_url, '.jpg', '.webp') WHERE image_url LIKE '%.jpg';
+    UPDATE events SET image_url = REPLACE(image_url, '.jpg', '.webp') WHERE image_url LIKE '%.jpg';
   `);
 
   seedInitialDataIfNeeded();
@@ -957,7 +981,7 @@ function seedInitialDataIfNeeded() {
     `La recherche scientifique contemporaine ne peut plus s'exercer en silo. Dans de nombreuses universités, des centaines de travaux de fin de cycle (TFC) et de mémoires de grande valeur restent archivés sous forme papier sans être consultables par les promotions suivantes.\n\nEn centralisant des travaux vérifiés et validés, GALILEO permet à chaque étudiant et chercheur de bâtir sur des fondations solides, d'éviter la duplication des sujets et d'initier des collaborations interdisciplinaires entre l'informatique, l'économie et les sciences de la santé.`,
     'Comité Éditorial GALILEO',
     1,
-    '/src/assets/images/galileo_blog_research_1794249581375.jpg',
+    '/src/assets/images/galileo_blog_research_1794249581375.webp',
     '2026-11-05T10:00:00Z'
   );
   insertArticle.run(
@@ -1001,7 +1025,7 @@ function seedInitialDataIfNeeded() {
     'Conférences · Présentations · Questions-réponses · Réseautage',
     'Participation gratuite sur inscription',
     'Cette rencontre réunit étudiants, enseignants et jeunes chercheurs autour de présentations de mémoires, d’échanges méthodologiques et d’opportunités de collaboration interuniversitaire à Bukavu.',
-    '/src/assets/images/galileo_event_bukavu_1794249581051.jpg',
+    '/src/assets/images/galileo_event_bukavu_1794249581051.webp',
     now
   );
   insertEvent.run(

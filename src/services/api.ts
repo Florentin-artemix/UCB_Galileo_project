@@ -13,12 +13,37 @@ import {
   AISettingsView,
   StorageSettingsView,
   SuggestedPublication,
+  AccountType,
 } from '../types/galileo';
 
-let currentAuthToken: string | null = null;
+const AUTH_TOKEN_STORAGE_KEY = 'galileo_auth_token';
+
+function readStoredAuthToken(): string | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage access errors
+  }
+  return null;
+}
+
+let currentAuthToken: string | null = readStoredAuthToken();
 
 export function setApiAuthToken(token: string | null) {
   currentAuthToken = token;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (token) {
+        window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore storage access errors
+  }
 }
 
 export function getApiAuthToken(): string | null {
@@ -73,6 +98,8 @@ export const api = {
     password: string;
     institution?: string;
     faculty?: string;
+    accountType?: AccountType;
+    matricule?: string;
   }) {
     return requestJson<{ token: string; user: UserProfile }>('/api/v1/auth/register', {
       method: 'POST',
@@ -375,6 +402,7 @@ export const api = {
         last_name: string;
         institution: string | null;
         faculty: string | null;
+        matricule: string | null;
         status: string;
         plan_code: 'STANDARD' | 'PREMIUM';
         max_attached_docs: number;
@@ -386,6 +414,23 @@ export const api = {
     return requestJson<{ user: UserProfile }>(`/api/v1/admin/users/${userId}/roles`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    });
+  },
+  updateUserMatricule(userId: string, matricule: string | null) {
+    return requestJson<{ user: UserProfile }>(`/api/v1/admin/users/${userId}/matricule`, {
+      method: 'PATCH',
+      body: JSON.stringify({ matricule }),
+    });
+  },
+  activateUser(userId: string) {
+    return requestJson<{ user: UserProfile }>(`/api/v1/admin/users/${userId}/activate`, {
+      method: 'POST',
+    });
+  },
+  resetUserPassword(userId: string, password: string) {
+    return requestJson<{ ok: boolean; userId: string }>(`/api/v1/admin/users/${userId}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ password }),
     });
   },
   createCategory(payload: { kind: string; name: string; parentName?: string }) {
@@ -448,4 +493,39 @@ export const api = {
   listAuditLogs() {
     return requestJson<{ items: AuditLogItem[] }>('/api/v1/admin/audit-logs');
   },
+
+  // Deepgram Voice (TTS & Flux STT temporary token)
+  async voiceSpeak(text: string, model: VoiceTtsModel = 'aura-2-agathe-fr'): Promise<Blob> {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    if (currentAuthToken) {
+      headers.set('Authorization', `Bearer ${currentAuthToken}`);
+    }
+    const res = await fetch('/api/v1/voice/speak', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ text, model }),
+    });
+    if (!res.ok) {
+      let errPayload: { message?: string } = {};
+      try {
+        errPayload = await res.json();
+      } catch {
+        // ignore
+      }
+      throw new Error(errPayload.message || `Erreur vocale (${res.status})`);
+    }
+    return res.blob();
+  },
+  voiceToken() {
+    return requestJson<{
+      accessToken: string;
+      expiresIn: number;
+      wsUrl: string;
+      model: string;
+      language: string;
+    }>('/api/v1/voice/token', { method: 'POST' });
+  },
 };
+
+export type VoiceTtsModel = 'aura-2-agathe-fr' | 'flux-camille-fr';
+

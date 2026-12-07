@@ -15,6 +15,8 @@ import {
   Upload,
   Sparkles,
   Play,
+  KeyRound,
+  Search,
 } from 'lucide-react';
 import {
   AppView,
@@ -146,8 +148,8 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
         </div>
       </div>
 
-      {/* 4 Tabular Metric Cards matching Figma */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+      {/* Tabular Metric Cards matching Figma */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <button
           type="button"
           onClick={() => setActiveTab('FAVORITES')}
@@ -176,6 +178,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
           </p>
         </button>
 
+        {/* Tuile Discussions Forum masquée temporairement (réversible)
         <button
           type="button"
           onClick={() => onNavigate('COMMUNITY')}
@@ -189,6 +192,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
             {String(metrics.discussionsCount).padStart(2, '0')}
           </p>
         </button>
+        */}
 
         <button
           type="button"
@@ -510,6 +514,8 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
       first_name: string;
       last_name: string;
       institution: string | null;
+      matricule: string | null;
+      status: string;
       plan_code: 'STANDARD' | 'PREMIUM';
       roles: string[];
     }>
@@ -548,6 +554,25 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
   const [storageStatusMessage, setStorageStatusMessage] = useState<string | null>(null);
   const [testingStorage, setTestingStorage] = useState(false);
 
+  // Admin password reset state
+  const [resetPasswordUser, setResetPasswordUser] = useState<{
+    id: string;
+    name: string;
+    email: string;
+  } | null>(null);
+  const [tempPassword, setTempPassword] = useState('');
+  const [resettingPassword, setResettingPassword] = useState(false);
+  const [userResetMessage, setUserResetMessage] = useState<{
+    type: 'success' | 'error';
+    text: string;
+  } | null>(null);
+
+  // Admin Users search filter, inline matricule edit, and account activation state
+  const [userSearchQuery, setUserSearchQuery] = useState('');
+  const [matriculeDraftByUser, setMatriculeDraftByUser] = useState<Record<string, string>>({});
+  const [savingMatriculeUserId, setSavingMatriculeUserId] = useState<string | null>(null);
+  const [activatingUserId, setActivatingUserId] = useState<string | null>(null);
+
   const loadModerationData = async () => {
     if (!isModeratorOrAdmin) return;
     const [ov, pubs, reps, cats] = await Promise.all([
@@ -569,6 +594,11 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
         api.listAuditLogs(),
       ]);
       setUsersList(uRes.items);
+      const nextDrafts: Record<string, string> = {};
+      for (const item of uRes.items) {
+        nextDrafts[item.id] = item.matricule || '';
+      }
+      setMatriculeDraftByUser(nextDrafts);
       setAiSettings(aiRes);
       setAiProvider(aiRes.provider);
       setAiModel(aiRes.model);
@@ -705,6 +735,107 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
       setTestingStorage(false);
     }
   };
+
+  const handleResetUserPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!resetPasswordUser) return;
+    if (tempPassword.trim().length < 6) {
+      setUserResetMessage({
+        type: 'error',
+        text: 'Le mot de passe temporaire doit contenir au moins 6 caractères.',
+      });
+      return;
+    }
+    setResettingPassword(true);
+    setUserResetMessage(null);
+    try {
+      await api.resetUserPassword(resetPasswordUser.id, tempPassword);
+      setUserResetMessage({
+        type: 'success',
+        text: `Mot de passe réinitialisé pour ${resetPasswordUser.name} (${resetPasswordUser.email}). L’opération a été enregistrée dans le journal d’audit.`,
+      });
+      setResetPasswordUser(null);
+      setTempPassword('');
+      await loadModerationData();
+    } catch (err) {
+      setUserResetMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Impossible de réinitialiser le mot de passe.',
+      });
+    } finally {
+      setResettingPassword(false);
+    }
+  };
+
+  const handleSaveUserMatricule = async (targetUser: {
+    id: string;
+    first_name: string;
+    last_name: string;
+  }) => {
+    setSavingMatriculeUserId(targetUser.id);
+    setUserResetMessage(null);
+    const rawDraft = (matriculeDraftByUser[targetUser.id] ?? '').trim();
+    try {
+      const res = await api.updateUserMatricule(targetUser.id, rawDraft ? rawDraft : null);
+      const fullName = `${targetUser.first_name} ${targetUser.last_name}`.trim();
+      setUserResetMessage({
+        type: 'success',
+        text: res.user.matricule
+          ? `Matricule mis à jour pour ${fullName} : ${res.user.matricule}.`
+          : `Matricule libéré pour ${fullName}.`,
+      });
+      await loadModerationData();
+    } catch (err) {
+      setUserResetMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Impossible de mettre à jour le matricule.',
+      });
+    } finally {
+      setSavingMatriculeUserId(null);
+    }
+  };
+
+  const handleActivateUser = async (targetUser: {
+    id: string;
+    first_name: string;
+    last_name: string;
+    email: string;
+  }) => {
+    setActivatingUserId(targetUser.id);
+    setUserResetMessage(null);
+    try {
+      await api.activateUser(targetUser.id);
+      const fullName = `${targetUser.first_name} ${targetUser.last_name}`.trim();
+      setUserResetMessage({
+        type: 'success',
+        text: `Le compte de ${fullName} (${targetUser.email}) a été activé avec succès.`,
+      });
+      await loadModerationData();
+    } catch (err) {
+      setUserResetMessage({
+        type: 'error',
+        text: err instanceof Error ? err.message : 'Impossible d’activer ce compte.',
+      });
+    } finally {
+      setActivatingUserId(null);
+    }
+  };
+
+  const filteredUsersList = usersList.filter((u) => {
+    const q = userSearchQuery.trim().toLowerCase();
+    if (!q) return true;
+    const normalizedQ = q.toUpperCase().replace(/[\s/.-]+/g, '');
+    const fullName = `${u.first_name} ${u.last_name}`.toLowerCase();
+    const email = (u.email || '').toLowerCase();
+    const matricule = (u.matricule || '').toLowerCase();
+    const matriculeUpper = (u.matricule || '').toUpperCase();
+    return (
+      fullName.includes(q) ||
+      email.includes(q) ||
+      matricule.includes(q) ||
+      (normalizedQ.length > 0 && matriculeUpper.includes(normalizedQ))
+    );
+  });
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 pb-24 space-y-8">
@@ -1219,71 +1350,176 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
 
       {/* TAB 4: USERS, ROLES & SUBSCRIPTIONS */}
       {activeTab === 'USERS' && isAdmin && (
-        <div className="bg-white rounded-2xl border border-[#E0E5ED] overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-[#F5F7FA] border-b border-[#E0E5ED] text-[#667385] uppercase">
-                <tr>
-                  <th className="py-3.5 px-4">Utilisateur</th>
-                  <th className="py-3.5 px-4">Établissement</th>
-                  <th className="py-3.5 px-4">Rôle Applicatif</th>
-                  <th className="py-3.5 px-4">Abonnement (Séparé du rôle)</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E0E5ED]">
-                {usersList.map((u) => {
-                  const highestRole = u.roles.includes('ADMIN')
-                    ? 'ADMIN'
-                    : u.roles.includes('MODERATOR')
-                      ? 'MODERATOR'
-                      : 'MEMBER';
-                  return (
-                    <tr key={u.id}>
-                      <td className="py-3.5 px-4">
-                        <p className="font-bold text-[#0F2442]">
-                          {u.first_name} {u.last_name}
-                        </p>
-                        <p className="text-[#667385]">{u.email}</p>
-                      </td>
-                      <td className="py-3.5 px-4 text-[#667385]">
-                        {u.institution || 'Non renseigné'}
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <select
-                          value={highestRole}
-                          onChange={async (e) => {
-                            await api.updateUserRoleOrPlan(u.id, {
-                              roleCode: e.target.value,
-                            });
-                            loadModerationData();
-                          }}
-                          className="px-2.5 py-1.5 rounded border border-[#E0E5ED] bg-[#F5F7FA] font-semibold text-[#0F2442]"
-                        >
-                          <option value="MEMBER">MEMBER</option>
-                          <option value="MODERATOR">MODERATOR</option>
-                          <option value="ADMIN">ADMIN</option>
-                        </select>
-                      </td>
-                      <td className="py-3.5 px-4">
-                        <select
-                          value={u.plan_code}
-                          onChange={async (e) => {
-                            await api.updateUserRoleOrPlan(u.id, {
-                              planCode: e.target.value,
-                            });
-                            loadModerationData();
-                          }}
-                          className="px-2.5 py-1.5 rounded border border-[#E0E5ED] bg-[#F5F7FA] font-semibold text-[#1F5294]"
-                        >
-                          <option value="STANDARD">STANDARD (2 docs/chat)</option>
-                          <option value="PREMIUM">PREMIUM (10 docs/chat)</option>
-                        </select>
+        <div className="space-y-4">
+          {userResetMessage && (
+            <div
+              className={`p-3.5 rounded-xl border text-xs ${
+                userResetMessage.type === 'success'
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                  : 'bg-red-50 border-red-200 text-red-700'
+              }`}
+            >
+              {userResetMessage.text}
+            </div>
+          )}
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="relative flex-1 max-w-md">
+              <Search className="w-4 h-4 text-[#667385] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={userSearchQuery}
+                onChange={(e) => setUserSearchQuery(e.target.value)}
+                placeholder="Filtrer par nom, e-mail ou matricule…"
+                className="w-full pl-9 pr-3 py-2 text-xs rounded-xl border border-[#E0E5ED] bg-white focus:outline-none focus:border-[#1F5294]"
+              />
+            </div>
+            <p className="text-xs text-[#667385] font-tabular">
+              {filteredUsersList.length} / {usersList.length} utilisateurs affichés
+            </p>
+          </div>
+
+          <div className="bg-white rounded-2xl border border-[#E0E5ED] overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="bg-[#F5F7FA] border-b border-[#E0E5ED] text-[#667385] uppercase">
+                  <tr>
+                    <th className="py-3.5 px-4">Utilisateur</th>
+                    <th className="py-3.5 px-4">Matricule</th>
+                    <th className="py-3.5 px-4">Établissement</th>
+                    <th className="py-3.5 px-4">Rôle Applicatif</th>
+                    <th className="py-3.5 px-4">Abonnement (Séparé du rôle)</th>
+                    <th className="py-3.5 px-4">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E0E5ED]">
+                  {filteredUsersList.map((u) => {
+                    const highestRole = u.roles.includes('ADMIN')
+                      ? 'ADMIN'
+                      : u.roles.includes('MODERATOR')
+                        ? 'MODERATOR'
+                        : 'MEMBER';
+                    const isPending = u.status === 'PENDING';
+                    return (
+                      <tr key={u.id}>
+                        <td className="py-3.5 px-4">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <p className="font-bold text-[#0F2442]">
+                              {u.first_name} {u.last_name}
+                            </p>
+                            {isPending && (
+                              <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-semibold">
+                                En attente
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[#667385]">{u.email}</p>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <p className="font-tabular font-semibold text-[#0F2442] mb-1">
+                            {u.matricule || '—'}
+                          </p>
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              value={matriculeDraftByUser[u.id] ?? ''}
+                              onChange={(e) =>
+                                setMatriculeDraftByUser((prev) => ({
+                                  ...prev,
+                                  [u.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Vide = libérer"
+                              className="w-28 px-2 py-1 text-xs rounded border border-[#E0E5ED] bg-[#F5F7FA] font-tabular focus:outline-none focus:border-[#1F5294]"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingMatriculeUserId === u.id}
+                              onClick={() => handleSaveUserMatricule(u)}
+                              className="px-2.5 py-1 text-[11px] font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded cursor-pointer disabled:opacity-50"
+                            >
+                              {savingMatriculeUserId === u.id ? '…' : 'Enregistrer'}
+                            </button>
+                          </div>
+                        </td>
+                        <td className="py-3.5 px-4 text-[#667385]">
+                          {u.institution || 'Non renseigné'}
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <select
+                            value={highestRole}
+                            onChange={async (e) => {
+                              await api.updateUserRoleOrPlan(u.id, {
+                                roleCode: e.target.value,
+                              });
+                              loadModerationData();
+                            }}
+                            className="px-2.5 py-1.5 rounded border border-[#E0E5ED] bg-[#F5F7FA] font-semibold text-[#0F2442]"
+                          >
+                            <option value="MEMBER">MEMBER</option>
+                            <option value="MODERATOR">MODERATOR</option>
+                            <option value="ADMIN">ADMIN</option>
+                          </select>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <select
+                            value={u.plan_code}
+                            onChange={async (e) => {
+                              await api.updateUserRoleOrPlan(u.id, {
+                                planCode: e.target.value,
+                              });
+                              loadModerationData();
+                            }}
+                            className="px-2.5 py-1.5 rounded border border-[#E0E5ED] bg-[#F5F7FA] font-semibold text-[#1F5294]"
+                          >
+                            <option value="STANDARD">STANDARD (2 docs/chat)</option>
+                            <option value="PREMIUM">PREMIUM (10 docs/chat)</option>
+                          </select>
+                        </td>
+                        <td className="py-3.5 px-4">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {isPending && (
+                              <button
+                                type="button"
+                                disabled={activatingUserId === u.id}
+                                onClick={() => handleActivateUser(u)}
+                                className="px-2.5 py-1.5 text-xs font-semibold text-white bg-[#15803D] hover:bg-[#166534] rounded-lg inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                                {activatingUserId === u.id ? 'Activation…' : 'Activer'}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setUserResetMessage(null);
+                                setTempPassword('');
+                                setResetPasswordUser({
+                                  id: u.id,
+                                  name: `${u.first_name} ${u.last_name}`.trim(),
+                                  email: u.email,
+                                });
+                              }}
+                              className="px-3 py-1.5 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-lg inline-flex items-center gap-1.5 cursor-pointer"
+                            >
+                              <KeyRound className="w-3.5 h-3.5 text-[#1F5294]" />
+                              Mot de passe
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {filteredUsersList.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className="py-6 px-4 text-center text-[#667385]">
+                        Aucun utilisateur ne correspond à votre filtre.
                       </td>
                     </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       )}
@@ -1533,6 +1769,59 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
                 className="px-4 py-2 text-xs font-semibold text-white bg-[#B91C1C] rounded-lg cursor-pointer"
               >
                 Confirmer le rejet
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ADMIN PASSWORD RESET MODAL */}
+      {resetPasswordUser && (
+        <div className="fixed inset-0 z-50 bg-[#0F2442]/50 backdrop-blur-xs flex items-center justify-center p-4">
+          <form
+            onSubmit={handleResetUserPassword}
+            className="bg-white rounded-2xl border border-[#E0E5ED] max-w-md w-full p-6 space-y-4"
+          >
+            <div className="space-y-1">
+              <h3 className="text-base font-bold text-[#0F2442]">
+                Réinitialiser le mot de passe
+              </h3>
+              <p className="text-xs text-[#667385]">
+                Compte ciblé : <strong className="text-[#0F2442]">{resetPasswordUser.name}</strong> ({resetPasswordUser.email})
+              </p>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-[#0F2442] mb-1">
+                Mot de passe temporaire (minimum 6 caractères)
+              </label>
+              <input
+                type="password"
+                required
+                minLength={6}
+                value={tempPassword}
+                onChange={(e) => setTempPassword(e.target.value)}
+                placeholder="Saisissez le mot de passe temporaire"
+                className="w-full px-3 py-2 text-xs rounded-lg border border-[#E0E5ED]"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={resettingPassword}
+                onClick={() => {
+                  setResetPasswordUser(null);
+                  setTempPassword('');
+                }}
+                className="px-4 py-2 text-xs text-[#667385] cursor-pointer"
+              >
+                Annuler
+              </button>
+              <button
+                type="submit"
+                disabled={resettingPassword}
+                className="px-4 py-2 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                {resettingPassword ? 'Enregistrement…' : 'Enregistrer le mot de passe'}
               </button>
             </div>
           </form>

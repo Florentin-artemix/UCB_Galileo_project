@@ -17,10 +17,15 @@ import {
 import {
   attachAuthUser,
   requireAuth,
+  requireActiveAccount,
   requirePermission,
   createAuthToken,
   loadUserById,
   logAudit,
+  checkLoginRateLimit,
+  checkRegisterRateLimit,
+  normalizeMatricule,
+  isValidMatricule,
   AuthenticatedRequest,
 } from './src/server/auth.js';
 import { extractMetadataFromPdf, extractPagesFromPdfBuffer } from './src/server/pdfExtractor.js';
@@ -38,7 +43,38 @@ import {
   readPdfFromStorage,
   testCloudflareR2Connection,
 } from './src/server/storageProvider.js';
+import {
+  checkVoiceRateLimit,
+  createDeepgramTemporaryToken,
+  synthesizeFrenchSpeech,
+} from './src/server/voiceService.js';
 
+function validateProductionSecrets(): void {
+  if (process.env.NODE_ENV !== 'production') {
+    return;
+  }
+  const missingOrDefault: string[] = [];
+  const jwtSecret = (process.env.JWT_SECRET || '').trim();
+  const aiEncryptionKey = (process.env.AI_ENCRYPTION_KEY || '').trim();
+
+  if (!jwtSecret || jwtSecret === '2025') {
+    missingOrDefault.push('JWT_SECRET');
+  }
+  if (!aiEncryptionKey || aiEncryptionKey === '2025') {
+    missingOrDefault.push('AI_ENCRYPTION_KEY');
+  }
+
+  if (missingOrDefault.length > 0) {
+    console.error(
+      `[GALILEO][SECURITE] Démarrage refusé en mode production (NODE_ENV=production) : ` +
+        `variable(s) manquante(s) ou égale(s) à la valeur par défaut non sécurisée ("2025") : ${missingOrDefault.join(', ')}. ` +
+        `Veuillez définir une valeur secrète robuste pour chaque variable avant de relancer le serveur.`
+    );
+    process.exit(1);
+  }
+}
+
+validateProductionSecrets();
 initDatabase();
 initStorageSettingsTable();
 
@@ -73,14 +109,70 @@ async function startServer() {
   // ============================================================================
   // 1. AUTHENTICATION & USER PROFILE / DEMO ROLE SWITCHER
   // ============================================================================
+  const MATRICULE_INVALID_MESSAGE =
+    "Le numéro matricule saisi n'a pas un format valide. Il figure sur votre carte d'étudiant.";
+  const MATRICULE_EXISTS_MESSAGE =
+    "Ce numéro matricule est déjà associé à un compte. Si c'est le vôtre, connectez-vous. Si quelqu'un l'a utilisé à votre place, signalez-le à l'administration, qui vérifiera et vous rendra votre matricule.";
+
+  function resolveAccountType(raw: unknown): 'STUDENT' | 'TEACHER' | 'RESEARCHER' | 'OTHER' {
+    const val = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+    if (val === 'TEACHER' || val === 'ENSEIGNANT') return 'TEACHER';
+    if (val === 'RESEARCHER' || val === 'CHERCHEUR') return 'RESEARCHER';
+    if (val === 'OTHER' || val === 'AUTRE' || val === 'EXTERNAL' || val === 'EXTERNE') return 'OTHER';
+    return 'STUDENT';
+  }
+
+  function isSqliteUniqueConstraintError(err: unknown): boolean {
+    if (!err || typeof err !== 'object') return false;
+    const e = err as { code?: string; message?: string };
+    return (
+      e.code === 'SQLITE_CONSTRAINT_UNIQUE' ||
+      (typeof e.message === 'string' &&
+        (e.message.includes('SQLITE_CONSTRAINT_UNIQUE') || e.message.includes('UNIQUE constraint failed')))
+    );
+  }
+
   app.post('/api/v1/auth/register', (req, res) => {
-    const { email, password, firstName, lastName, institution, faculty } = req.body || {};
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkRegisterRateLimit(clientIp)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        message: 'Trop de tentatives. Veuillez réessayer ultérieurement.',
+      });
+      return;
+    }
+
+    const { email, password, firstName, lastName, institution, faculty, accountType, matricule } =
+      req.body || {};
     if (!email || !password || !firstName) {
       res.status(400).json({
         code: 'VALIDATION_ERROR',
         message: 'Le nom complet, l’adresse e-mail et le mot de passe sont obligatoires.',
       });
       return;
+    }
+
+    const resolvedAccountType = resolveAccountType(accountType);
+    const isStudent = resolvedAccountType === 'STUDENT';
+    let storedMatricule: string | null = null;
+
+    if (isStudent) {
+      if (typeof matricule !== 'string' || !matricule.trim()) {
+        res.status(400).json({
+          code: 'MATRICULE_REQUIRED',
+          message: 'Le numéro matricule est obligatoire pour un étudiant UCB.',
+        });
+        return;
+      }
+      const normalizedMat = normalizeMatricule(matricule);
+      if (!isValidMatricule(normalizedMat)) {
+        res.status(400).json({
+          code: 'MATRICULE_INVALID',
+          message: MATRICULE_INVALID_MESSAGE,
+        });
+        return;
+      }
+      storedMatricule = normalizedMat;
     }
 
     const normalizedEmail = String(email).trim().toLowerCase();
@@ -93,14 +185,33 @@ async function startServer() {
       return;
     }
 
+    if (storedMatricule) {
+      const existingMatricule = db
+        .prepare('SELECT id FROM users WHERE matricule = ?')
+        .get(storedMatricule);
+      if (existingMatricule) {
+        res.status(409).json({
+          code: 'MATRICULE_EXISTS',
+          message: MATRICULE_EXISTS_MESSAGE,
+        });
+        return;
+      }
+    }
+
     const userId = `user-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
     const passHash = hashPassword(String(password));
+    const initialStatus = isStudent ? 'ACTIVE' : 'PENDING';
+    const initialMaxDocs = isStudent ? 2 : 0;
+    const initialDailyMessages = isStudent ? 30 : 0;
+    const welcomeBody = isStudent
+      ? 'Votre espace académique est prêt. Explorez la bibliothèque ou interrogez l’assistant IA.'
+      : 'Votre compte est en attente de validation par un administrateur. Vous pouvez déjà consulter le catalogue public ; l’assistant IA et les fonctions vocales seront activés après validation.';
 
     const createTx = db.transaction(() => {
       db.prepare(
-        `INSERT INTO users (id, email, password_hash, first_name, last_name, institution, faculty, status, is_demo, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 0, ?, ?)`
+        `INSERT INTO users (id, email, password_hash, first_name, last_name, institution, faculty, matricule, status, is_demo, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
       ).run(
         userId,
         normalizedEmail,
@@ -109,6 +220,8 @@ async function startServer() {
         String(lastName || '').trim(),
         institution ? String(institution).trim() : null,
         faculty ? String(faculty).trim() : null,
+        storedMatricule,
+        initialStatus,
         now,
         now
       );
@@ -116,19 +229,43 @@ async function startServer() {
       db.prepare('INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)').run(userId, 'role-member');
       db.prepare(
         `INSERT INTO subscriptions (id, user_id, plan_code, status, max_attached_docs, daily_ai_messages, starts_at)
-         VALUES (?, ?, 'STANDARD', 'ACTIVE', 2, 30, ?)`
-      ).run(`sub-${userId}`, userId, now);
+         VALUES (?, ?, 'STANDARD', ?, ?, ?, ?)`
+      ).run(`sub-${userId}`, userId, initialStatus, initialMaxDocs, initialDailyMessages, now);
 
       db.prepare(
         `INSERT INTO notifications (id, user_id, type, title, body, created_at)
-         VALUES (?, ?, 'WELCOME', 'Bienvenue sur GALILEO', 'Votre espace académique est prêt. Explorez la bibliothèque ou interrogez l’assistant IA.', ?)`
-      ).run(crypto.randomUUID(), userId, now);
+         VALUES (?, ?, 'WELCOME', 'Bienvenue sur GALILEO', ?, ?)`
+      ).run(crypto.randomUUID(), userId, welcomeBody, now);
     });
 
-    createTx();
+    try {
+      createTx();
+    } catch (err: unknown) {
+      if (isSqliteUniqueConstraintError(err)) {
+        const msg = err instanceof Error ? err.message : '';
+        if (msg.toLowerCase().includes('matricule')) {
+          res.status(409).json({
+            code: 'MATRICULE_EXISTS',
+            message: MATRICULE_EXISTS_MESSAGE,
+          });
+          return;
+        }
+        res.status(409).json({
+          code: 'EMAIL_EXISTS',
+          message: 'Un compte existe déjà avec cette adresse e-mail.',
+        });
+        return;
+      }
+      throw err;
+    }
+
     const user = loadUserById(userId);
     const token = createAuthToken(userId);
-    logAudit(user, 'USER_REGISTERED', 'users', userId, { email: normalizedEmail });
+    logAudit(user, 'USER_REGISTERED', 'users', userId, {
+      email: normalizedEmail,
+      accountType: resolvedAccountType,
+      matricule: storedMatricule,
+    });
 
     res.status(201).json({ token, user });
   });
@@ -143,9 +280,19 @@ async function startServer() {
       return;
     }
 
+    const normalizedEmail = String(email).trim().toLowerCase();
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    if (!checkLoginRateLimit(clientIp, normalizedEmail)) {
+      res.status(429).json({
+        code: 'RATE_LIMITED',
+        message: 'Trop de tentatives. Veuillez réessayer ultérieurement.',
+      });
+      return;
+    }
+
     const row = db
       .prepare('SELECT id, password_hash, status FROM users WHERE email = ?')
-      .get(String(email).trim().toLowerCase()) as
+      .get(normalizedEmail) as
       | { id: string; password_hash: string; status: string }
       | undefined;
 
@@ -157,7 +304,7 @@ async function startServer() {
       return;
     }
 
-    if (row.status !== 'ACTIVE') {
+    if (row.status !== 'ACTIVE' && row.status !== 'PENDING') {
       res.status(403).json({
         code: 'ACCOUNT_SUSPENDED',
         message: 'Ce compte est actuellement suspendu.',
@@ -170,8 +317,13 @@ async function startServer() {
     res.json({ token, user });
   });
 
-  // Quick Demo Account Switcher for testing the 5 Figma personas effortlessly
+  // Quick Demo Account Switcher — locked behind explicit DEMO_MODE=true
   app.post('/api/v1/auth/demo-switch', (req, res) => {
+    if (process.env.DEMO_MODE !== 'true') {
+      res.status(404).json({ code: 'NOT_FOUND', message: 'Route introuvable.' });
+      return;
+    }
+
     const { demoUserId, email } = req.body || {};
     if ((!demoUserId && !email) || demoUserId === 'VISITOR') {
       res.json({ token: null, user: null });
@@ -213,8 +365,8 @@ async function startServer() {
     res.json({ user: loadUserById(req.user!.id) });
   });
 
-  // Commercial subscription switch (STANDARD vs PREMIUM) — never grants admin/moderator roles
-  app.post('/api/v1/users/me/subscription', requireAuth, (req: AuthenticatedRequest, res) => {
+  // Commercial subscription switch (STANDARD vs PREMIUM) — restricted to user.manage permission
+  app.post('/api/v1/users/me/subscription', requirePermission('user.manage'), (req: AuthenticatedRequest, res) => {
     const { planCode } = req.body || {};
     const nextPlan = planCode === 'PREMIUM' ? 'PREMIUM' : 'STANDARD';
     const maxDocs = nextPlan === 'PREMIUM' ? 10 : 2;
@@ -764,7 +916,7 @@ async function startServer() {
     };
   }
 
-  app.get('/api/v1/conversations', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/v1/conversations', requireActiveAccount, (req: AuthenticatedRequest, res) => {
     const rows = db
       .prepare('SELECT * FROM conversations WHERE user_id = ? ORDER BY updated_at DESC')
       .all(req.user!.id) as Array<Record<string, unknown>>;
@@ -788,7 +940,7 @@ async function startServer() {
     res.json({ items });
   });
 
-  app.get('/api/v1/assistant/recommendations', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/v1/assistant/recommendations', requireActiveAccount, (req: AuthenticatedRequest, res) => {
     const items = getDomainRecommendationsForUser({
       userId: req.user!.id,
       userFaculty: req.user!.faculty,
@@ -801,7 +953,7 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v1/conversations', requirePermission('conversation.create'), (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/conversations', requireActiveAccount, requirePermission('conversation.create'), (req: AuthenticatedRequest, res) => {
     const { title, publicationIds } = req.body || {};
     const convId = `conv-${crypto.randomUUID().slice(0, 8)}`;
     const now = new Date().toISOString();
@@ -859,7 +1011,7 @@ async function startServer() {
     res.status(201).json({ conversation: getConversationWithDetails(convId) });
   });
 
-  app.get('/api/v1/conversations/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.get('/api/v1/conversations/:id', requireActiveAccount, (req: AuthenticatedRequest, res) => {
     const conv = getConversationWithDetails(req.params.id);
     if (!conv) {
       res.status(404).json({ code: 'NOT_FOUND', message: 'Conversation introuvable.' });
@@ -876,7 +1028,7 @@ async function startServer() {
     res.json({ conversation: conv });
   });
 
-  app.patch('/api/v1/conversations/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.patch('/api/v1/conversations/:id', requireActiveAccount, (req: AuthenticatedRequest, res) => {
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id) as
       | { id: string; user_id: string }
       | undefined;
@@ -900,7 +1052,7 @@ async function startServer() {
     res.json({ conversation: getConversationWithDetails(conv.id) });
   });
 
-  app.delete('/api/v1/conversations/:id', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.delete('/api/v1/conversations/:id', requireActiveAccount, (req: AuthenticatedRequest, res) => {
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id) as
       | { id: string; user_id: string }
       | undefined;
@@ -917,7 +1069,7 @@ async function startServer() {
   });
 
   // Attach one or multiple publications to a conversation (with quota check)
-  app.post('/api/v1/conversations/:id/publications', requireAuth, (req: AuthenticatedRequest, res) => {
+  app.post('/api/v1/conversations/:id/publications', requireActiveAccount, (req: AuthenticatedRequest, res) => {
     const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id) as
       | { id: string; user_id: string }
       | undefined;
@@ -971,7 +1123,7 @@ async function startServer() {
   // Detach a publication from a conversation (never deletes the publication itself!)
   app.delete(
     '/api/v1/conversations/:id/publications/:publicationId',
-    requireAuth,
+    requireActiveAccount,
     (req: AuthenticatedRequest, res) => {
       const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id) as
         | { id: string; user_id: string }
@@ -1004,6 +1156,7 @@ async function startServer() {
   // Send a message to the GALILEO native AI assistant
   app.post(
     '/api/v1/conversations/:id/messages',
+    requireActiveAccount,
     requirePermission('conversation.message.send'),
     async (req: AuthenticatedRequest, res) => {
       const conv = db.prepare('SELECT * FROM conversations WHERE id = ?').get(req.params.id) as
@@ -1604,7 +1757,7 @@ async function startServer() {
   app.get('/api/v1/admin/users', requirePermission('user.manage'), (_req, res) => {
     const users = db
       .prepare(
-        `SELECT u.id, u.email, u.first_name, u.last_name, u.institution, u.faculty, u.status, u.is_demo, u.created_at,
+        `SELECT u.id, u.email, u.first_name, u.last_name, u.institution, u.faculty, u.matricule, u.status, u.is_demo, u.created_at,
                 s.plan_code, s.max_attached_docs
          FROM users u
          LEFT JOIN subscriptions s ON s.user_id = u.id
@@ -1675,6 +1828,172 @@ async function startServer() {
       });
 
       res.json({ user: loadUserById(targetUserId) });
+    }
+  );
+
+  app.patch(
+    '/api/v1/admin/users/:id/matricule',
+    requirePermission('role.manage'),
+    (req: AuthenticatedRequest, res) => {
+      const targetUserId = req.params.id;
+      const targetUser = db
+        .prepare('SELECT id, email, matricule FROM users WHERE id = ?')
+        .get(targetUserId) as { id: string; email: string; matricule: string | null } | undefined;
+
+      if (!targetUser) {
+        res.status(404).json({
+          code: 'NOT_FOUND',
+          message: 'Utilisateur introuvable.',
+        });
+        return;
+      }
+
+      const rawMatricule = req.body?.matricule;
+      let nextMatricule: string | null = null;
+
+      if (rawMatricule === null || rawMatricule === undefined || (typeof rawMatricule === 'string' && !rawMatricule.trim())) {
+        nextMatricule = null;
+      } else if (typeof rawMatricule === 'string') {
+        const normalized = normalizeMatricule(rawMatricule);
+        if (!isValidMatricule(normalized)) {
+          res.status(400).json({
+            code: 'MATRICULE_INVALID',
+            message: MATRICULE_INVALID_MESSAGE,
+          });
+          return;
+        }
+        const conflict = db
+          .prepare('SELECT id FROM users WHERE matricule = ? AND id != ?')
+          .get(normalized, targetUserId);
+        if (conflict) {
+          res.status(409).json({
+            code: 'MATRICULE_EXISTS',
+            message: MATRICULE_EXISTS_MESSAGE,
+          });
+          return;
+        }
+        nextMatricule = normalized;
+      } else {
+        res.status(400).json({
+          code: 'MATRICULE_INVALID',
+          message: MATRICULE_INVALID_MESSAGE,
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      try {
+        db.prepare('UPDATE users SET matricule = ?, updated_at = ? WHERE id = ?').run(
+          nextMatricule,
+          now,
+          targetUserId
+        );
+      } catch (err: unknown) {
+        if (isSqliteUniqueConstraintError(err)) {
+          res.status(409).json({
+            code: 'MATRICULE_EXISTS',
+            message: MATRICULE_EXISTS_MESSAGE,
+          });
+          return;
+        }
+        throw err;
+      }
+
+      logAudit(req.user, 'USER_MATRICULE_UPDATED', 'users', targetUserId, {
+        previousMatricule: targetUser.matricule ?? null,
+        newMatricule: nextMatricule,
+        updatedAt: now,
+      });
+
+      res.json({ user: loadUserById(targetUserId) });
+    }
+  );
+
+  app.post(
+    '/api/v1/admin/users/:id/activate',
+    requirePermission('user.manage'),
+    (req: AuthenticatedRequest, res) => {
+      const targetUserId = req.params.id;
+      const targetUser = db
+        .prepare('SELECT id, email, status FROM users WHERE id = ?')
+        .get(targetUserId) as { id: string; email: string; status: string } | undefined;
+
+      if (!targetUser) {
+        res.status(404).json({
+          code: 'NOT_FOUND',
+          message: 'Utilisateur introuvable.',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const tx = db.transaction(() => {
+        db.prepare("UPDATE users SET status = 'ACTIVE', updated_at = ? WHERE id = ?").run(
+          now,
+          targetUserId
+        );
+        db.prepare(
+          `UPDATE subscriptions
+           SET status = 'ACTIVE',
+               max_attached_docs = CASE WHEN plan_code = 'PREMIUM' THEN 10 ELSE 2 END,
+               daily_ai_messages = CASE WHEN plan_code = 'PREMIUM' THEN 200 ELSE 30 END
+           WHERE user_id = ?`
+        ).run(targetUserId);
+      });
+      tx();
+
+      logAudit(req.user, 'USER_ACTIVATED_BY_ADMIN', 'users', targetUserId, {
+        previousStatus: targetUser.status,
+        newStatus: 'ACTIVE',
+        targetEmail: targetUser.email,
+        updatedAt: now,
+      });
+
+      res.json({ user: loadUserById(targetUserId) });
+    }
+  );
+
+  app.post(
+    '/api/v1/admin/users/:id/reset-password',
+    requirePermission('user.manage'),
+    (req: AuthenticatedRequest, res) => {
+      const targetUserId = req.params.id;
+      const { password } = req.body || {};
+
+      if (typeof password !== 'string' || password.trim().length < 6) {
+        res.status(400).json({
+          code: 'VALIDATION_ERROR',
+          message: 'Le mot de passe temporaire doit contenir au moins 6 caractères.',
+        });
+        return;
+      }
+
+      const targetUser = db
+        .prepare('SELECT id, email FROM users WHERE id = ?')
+        .get(targetUserId) as { id: string; email: string } | undefined;
+
+      if (!targetUser) {
+        res.status(404).json({
+          code: 'NOT_FOUND',
+          message: 'Utilisateur introuvable.',
+        });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      const newHash = hashPassword(password);
+      db.prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?').run(
+        newHash,
+        now,
+        targetUserId
+      );
+
+      logAudit(req.user, 'USER_PASSWORD_RESET_BY_ADMIN', 'users', targetUserId, {
+        targetEmail: targetUser.email,
+        updatedAt: now,
+      });
+
+      res.json({ ok: true, userId: targetUserId });
     }
   );
 
@@ -1882,6 +2201,98 @@ async function startServer() {
       .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 100')
       .all();
     res.json({ items });
+  });
+
+  // ============================================================================
+  // 6. DEEPGRAM VOICE SERVICES (TTS WITH FRENCH NUMBER NORMALIZATION & FLUX TOKEN)
+  // ============================================================================
+  app.post('/api/v1/voice/speak', async (req: AuthenticatedRequest, res) => {
+    if (req.user && req.user.status !== 'ACTIVE') {
+      res.status(403).json({
+        code: 'ACCOUNT_PENDING',
+        message:
+          'Votre compte est en attente de validation par un administrateur. Les fonctions vocales seront disponibles après activation.',
+      });
+      return;
+    }
+
+    const clientKey = req.user?.id || req.ip || 'anonymous';
+    if (!checkVoiceRateLimit(`speak:${clientKey}`)) {
+      res.status(429).json({
+        code: 'VOICE_RATE_LIMITED',
+        message: 'Trop de requêtes vocales. Patientez quelques secondes avant de réessayer.',
+      });
+      return;
+    }
+
+    const { text, model } = req.body || {};
+    if (typeof text !== 'string' || !text.trim()) {
+      res.status(400).json({
+        code: 'VALIDATION_ERROR',
+        message: 'Le texte à lire est obligatoire.',
+      });
+      return;
+    }
+
+    if (text.length > 8000) {
+      res.status(400).json({
+        code: 'TEXT_TOO_LONG',
+        message: 'Le texte dépasse la longueur maximale autorisée pour une lecture audio.',
+      });
+      return;
+    }
+
+    try {
+      const result = await synthesizeFrenchSpeech({ rawText: text, model });
+      res.setHeader('Content-Type', 'audio/mpeg');
+      res.setHeader('Content-Length', String(result.audioBuffer.length));
+      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('X-Voice-Cache', result.cacheStatus);
+      res.setHeader('X-Voice-Model', result.model);
+      res.send(result.audioBuffer);
+    } catch (err: unknown) {
+      const typedErr = err as Error & { statusCode?: number; code?: string };
+      const status = typedErr.statusCode || 502;
+      res.status(status).json({
+        code: typedErr.code || 'VOICE_TTS_ERROR',
+        message:
+          typedErr.message || 'Impossible de générer la lecture audio pour le moment.',
+      });
+    }
+  });
+
+  app.post('/api/v1/voice/token', async (req: AuthenticatedRequest, res) => {
+    if (req.user && req.user.status !== 'ACTIVE') {
+      res.status(403).json({
+        code: 'ACCOUNT_PENDING',
+        message:
+          'Votre compte est en attente de validation par un administrateur. Les fonctions vocales seront disponibles après activation.',
+      });
+      return;
+    }
+
+    const clientKey = req.user?.id || req.ip || 'anonymous';
+    if (!checkVoiceRateLimit(`token:${clientKey}`)) {
+      res.status(429).json({
+        code: 'VOICE_RATE_LIMITED',
+        message: 'Trop de requêtes vocales. Patientez quelques secondes avant de réessayer.',
+      });
+      return;
+    }
+
+    try {
+      const grant = await createDeepgramTemporaryToken();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(grant);
+    } catch (err: unknown) {
+      const typedErr = err as Error & { statusCode?: number; code?: string };
+      const status = typedErr.statusCode || 502;
+      res.status(status).json({
+        code: typedErr.code || 'VOICE_TOKEN_ERROR',
+        message:
+          typedErr.message || 'Impossible d’initialiser la reconnaissance vocale pour le moment.',
+      });
+    }
   });
 
   // Catch-all JSON 404 for unknown API routes

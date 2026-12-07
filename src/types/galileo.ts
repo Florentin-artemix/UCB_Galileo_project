@@ -1,5 +1,6 @@
 export type RoleCode = 'VISITOR' | 'MEMBER' | 'MODERATOR' | 'ADMIN';
 export type PlanCode = 'STANDARD' | 'PREMIUM';
+export type AccountType = 'STUDENT' | 'TEACHER' | 'RESEARCHER' | 'OTHER';
 export type WorkType = 'TFC' | 'MEMOIRE' | 'PROJET_TUTORE' | 'SYLLABUS' | 'ARTICLE';
 export type PublicationStatus = 'en_attente_validation' | 'publié' | 'rejeté';
 
@@ -10,6 +11,8 @@ export interface UserProfile {
   lastName: string;
   institution: string | null;
   faculty: string | null;
+  matricule: string | null;
+  status?: string;
   roles: string[];
   permissions: string[];
   planCode: PlanCode;

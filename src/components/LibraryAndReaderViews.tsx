@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Search,
   SlidersHorizontal,
@@ -16,6 +16,12 @@ import {
   ChevronLeft,
   ChevronRight,
   X,
+  Mic,
+  MicOff,
+  Loader2,
+  Share2,
+  Quote,
+  Check,
 } from 'lucide-react';
 import {
   AppView,
@@ -24,6 +30,13 @@ import {
   UserProfile,
 } from '../types/galileo';
 import { api } from '../services/api';
+import { VoiceAudioPlayer } from './VoiceAudioPlayer';
+import { FluxSpeechRecognizer, FluxRecognizerStatus } from '../services/voiceClient';
+import {
+  CitationFormat,
+  generateCitation,
+  copyTextToClipboard,
+} from '../utils/citation';
 
 const WORK_TYPE_TABS = [
   { code: 'ALL', label: 'Tous' },
@@ -64,13 +77,16 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   const [domain, setDomain] = useState('ALL');
   const [sort, setSort] = useState('recent');
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const [voiceStatus, setVoiceStatus] = useState<FluxRecognizerStatus>('idle');
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const recognizerRef = useRef<FluxSpeechRecognizer | null>(null);
 
-  const loadCatalog = async () => {
+  const loadCatalog = async (overrideQuery?: string) => {
     setLoading(true);
     setError(null);
     try {
       const res = await api.listPublications({
-        q: searchQuery,
+        q: overrideQuery !== undefined ? overrideQuery : searchQuery,
         workType,
         faculty,
         year,
@@ -88,6 +104,37 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   useEffect(() => {
     loadCatalog();
   }, [workType, faculty, year, domain, sort]);
+
+  useEffect(() => {
+    return () => {
+      recognizerRef.current?.stop(false);
+      recognizerRef.current = null;
+    };
+  }, []);
+
+  const handleToggleVoiceSearch = async () => {
+    setVoiceNotice(null);
+    if (recognizerRef.current?.isActive) {
+      recognizerRef.current.stop(true);
+      return;
+    }
+
+    const recognizer = new FluxSpeechRecognizer({
+      onStatusChange: (status) => setVoiceStatus(status),
+      onInterimTranscript: (interim) => {
+        setSearchQuery(interim);
+      },
+      onEndOfTurn: (finalTranscript) => {
+        setSearchQuery(finalTranscript);
+        loadCatalog(finalTranscript);
+      },
+      onError: (msg) => {
+        setVoiceNotice(msg);
+      },
+    });
+    recognizerRef.current = recognizer;
+    await recognizer.start();
+  };
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -142,6 +189,42 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             />
           </div>
           <button
+            type="button"
+            onClick={handleToggleVoiceSearch}
+            aria-label={
+              voiceStatus === 'listening'
+                ? 'Arrêter la recherche vocale'
+                : 'Rechercher à la voix en français'
+            }
+            title={
+              voiceStatus === 'listening'
+                ? 'Écoute en cours… cliquez pour lancer la recherche'
+                : 'Dictée vocale (français)'
+            }
+            className={`px-3 py-2.5 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap min-h-[40px] border transition-colors ${
+              voiceStatus === 'listening'
+                ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
+                : voiceStatus === 'connecting' || voiceStatus === 'stopping'
+                  ? 'bg-[#E8F2FA] text-[#1F5294] border-[#1F5294]/30'
+                  : 'bg-white text-[#0F2442] border-[#E0E5ED] hover:bg-[#E8F2FA] hover:text-[#1F5294]'
+            }`}
+          >
+            {voiceStatus === 'connecting' || voiceStatus === 'stopping' ? (
+              <Loader2 className="w-4 h-4 animate-spin" />
+            ) : voiceStatus === 'listening' ? (
+              <MicOff className="w-4 h-4" />
+            ) : (
+              <Mic className="w-4 h-4" />
+            )}
+            <span className="hidden sm:inline">
+              {voiceStatus === 'listening'
+                ? 'Écoute…'
+                : voiceStatus === 'connecting'
+                  ? 'Connexion…'
+                  : 'Voix'}
+            </span>
+          </button>
+          <button
             type="submit"
             className="px-4 py-2.5 text-xs font-semibold text-white bg-[#0F2442] hover:bg-[#19385E] rounded-lg cursor-pointer whitespace-nowrap min-h-[40px]"
           >
@@ -156,6 +239,30 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             Filtres
           </button>
         </form>
+
+        {voiceStatus === 'listening' && (
+          <p className="text-xs text-[#1F5294] font-medium flex items-center gap-1.5">
+            <span className="w-2 h-2 rounded-full bg-[#B91C1C] animate-pulse inline-block" />
+            Parlez en français… la recherche se lancera automatiquement à la fin de votre phrase.
+          </p>
+        )}
+
+        {voiceNotice && (
+          <div className="px-3.5 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-[#92400E] flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0 text-[#B45309]" />
+              {voiceNotice}
+            </span>
+            <button
+              type="button"
+              onClick={() => setVoiceNotice(null)}
+              aria-label="Fermer l’avertissement vocal"
+              className="text-[#92400E] hover:text-[#0F2442] cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
 
         {/* Interactive segmented filter controls (Buttons allowed per Zero-Pill rules) */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
@@ -539,9 +646,14 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
   const [pages, setPages] = useState<PublicationPage[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [shareCopied, setShareCopied] = useState(false);
+  const [citationFormat, setCitationFormat] = useState<CitationFormat>('APA');
+  const [citationCopied, setCitationCopied] = useState(false);
+  const [copyFeedbackError, setCopyFeedbackError] = useState<string | null>(null);
 
   useEffect(() => {
     setLoading(true);
+    setError(null);
     api
       .getPublication(publicationId)
       .then((res) => {
@@ -553,6 +665,39 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
       })
       .finally(() => setLoading(false));
   }, [publicationId, user?.id]);
+
+  const handleShare = async () => {
+    if (!publication) return;
+    setCopyFeedbackError(null);
+    const url =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}/doc/${encodeURIComponent(publication.id)}`
+        : `/doc/${encodeURIComponent(publication.id)}`;
+    const ok = await copyTextToClipboard(url);
+    if (ok) {
+      setShareCopied(true);
+      window.setTimeout(() => setShareCopied(false), 2500);
+    } else {
+      setCopyFeedbackError('Impossible de copier le lien automatiquement.');
+    }
+  };
+
+  const handleCopyCitation = async () => {
+    if (!publication) return;
+    setCopyFeedbackError(null);
+    const url =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}/doc/${encodeURIComponent(publication.id)}`
+        : `/doc/${encodeURIComponent(publication.id)}`;
+    const citationText = generateCitation(publication, citationFormat, url);
+    const ok = await copyTextToClipboard(citationText);
+    if (ok) {
+      setCitationCopied(true);
+      window.setTimeout(() => setCitationCopied(false), 2500);
+    } else {
+      setCopyFeedbackError('Impossible de copier la citation automatiquement.');
+    }
+  };
 
   if (loading) {
     return (
@@ -610,10 +755,17 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
             </p>
           </div>
 
-          <div className="space-y-2">
-            <h2 className="text-sm font-bold uppercase tracking-wider text-[#0F2442]">
-              Résumé du document
-            </h2>
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-sm font-bold uppercase tracking-wider text-[#0F2442]">
+                Résumé du document
+              </h2>
+              <VoiceAudioPlayer
+                text={`${publication.title}. ${publication.abstract || 'Résumé non renseigné dans le document original.'}`}
+                label="Écouter"
+                model="aura-2-agathe-fr"
+              />
+            </div>
             <p className="text-sm text-[#0F2442] leading-relaxed">
               {publication.abstract || 'Non renseigné dans le document original.'}
             </p>
@@ -767,6 +919,92 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
               </button>
             </div>
           )}
+          {/* Share Link & Academic Citation Box (accessible to everyone viewing the public detail card) */}
+          <div className="space-y-3 pt-2 border-t border-[#E0E5ED]">
+            <button
+              type="button"
+              onClick={handleShare}
+              className="w-full py-2.5 px-4 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+            >
+              {shareCopied ? (
+                <>
+                  <Check className="w-4 h-4 text-[#15803D]" />
+                  Lien copié dans le presse-papiers
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-4 h-4 text-[#1F5294]" />
+                  Partager
+                </>
+              )}
+            </button>
+
+            <div className="rounded-xl bg-[#F5F7FA] border border-[#E0E5ED] p-3.5 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#0F2442] inline-flex items-center gap-1.5">
+                  <Quote className="w-3.5 h-3.5 text-[#1F5294]" />
+                  Citer ce document
+                </span>
+                <div className="inline-flex items-center bg-white rounded-lg p-0.5 border border-[#E0E5ED]">
+                  {(
+                    [
+                      { id: 'APA', label: 'APA' },
+                      { id: 'ISO690', label: 'ISO 690' },
+                      { id: 'BIBTEX', label: 'BibTeX' },
+                    ] as const
+                  ).map((fmt) => (
+                    <button
+                      key={fmt.id}
+                      type="button"
+                      onClick={() => {
+                        setCitationFormat(fmt.id);
+                        setCitationCopied(false);
+                      }}
+                      className={`px-2 py-1 text-[11px] font-semibold rounded-md cursor-pointer transition-colors ${
+                        citationFormat === fmt.id
+                          ? 'bg-[#1F5294] text-white'
+                          : 'text-[#667385] hover:text-[#0F2442]'
+                      }`}
+                    >
+                      {fmt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <pre className="text-[11px] text-[#0F2442] bg-white border border-[#E0E5ED] rounded-lg p-2.5 whitespace-pre-wrap break-words font-sans leading-relaxed max-h-36 overflow-y-auto">
+                {generateCitation(
+                  publication,
+                  citationFormat,
+                  typeof window !== 'undefined'
+                    ? `${window.location.origin}/doc/${encodeURIComponent(publication.id)}`
+                    : `/doc/${encodeURIComponent(publication.id)}`
+                )}
+              </pre>
+
+              <button
+                type="button"
+                onClick={handleCopyCitation}
+                className="w-full py-2 px-3 text-xs font-semibold text-[#0F2442] bg-white hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                {citationCopied ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-[#15803D]" />
+                    Citation copiée ({citationFormat === 'ISO690' ? 'ISO 690' : citationFormat === 'BIBTEX' ? 'BibTeX' : 'APA'})
+                  </>
+                ) : (
+                  <>
+                    <Quote className="w-3.5 h-3.5 text-[#1F5294]" />
+                    Copier la citation
+                  </>
+                )}
+              </button>
+            </div>
+
+            {copyFeedbackError && (
+              <p className="text-[11px] text-[#B91C1C]">{copyFeedbackError}</p>
+            )}
+          </div>
         </aside>
       </div>
     </div>
@@ -778,6 +1016,7 @@ interface PdfReaderViewProps {
   initialPage?: number;
   user: UserProfile | null;
   onBack: () => void;
+  onPageChange?: (page: number) => void;
   onAskAssistantFromReader: (pub: Publication) => void;
   onNavigateLogin: () => void;
 }
@@ -787,6 +1026,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   initialPage = 1,
   user,
   onBack,
+  onPageChange,
   onAskAssistantFromReader,
   onNavigateLogin,
 }) => {
@@ -796,6 +1036,8 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   const [zoom, setZoom] = useState(100);
   const [viewMode, setViewMode] = useState<'STRUCTURED' | 'NATIVE_PDF'>('STRUCTURED');
   const [loading, setLoading] = useState(true);
+  const initialPageRef = useRef(initialPage);
+  initialPageRef.current = initialPage;
 
   useEffect(() => {
     if (!user) {
@@ -808,17 +1050,31 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
       .then((res) => {
         setPublication(res.publication);
         setPages(res.pages);
+        const requested = initialPageRef.current;
         const startPage =
-          initialPage >= 1 && initialPage <= (res.pages.length || 1) ? initialPage : 1;
+          requested >= 1 && requested <= (res.pages.length || 1) ? requested : 1;
         setCurrentPage(startPage);
+        if (startPage !== requested) {
+          onPageChange?.(startPage);
+        }
         api.recordReadingProgress(publicationId, startPage).catch(() => {});
       })
       .finally(() => setLoading(false));
-  }, [publicationId, initialPage, user?.id]);
+  }, [publicationId, user?.id]);
+
+  useEffect(() => {
+    if (pages.length === 0) return;
+    const clamped =
+      initialPage >= 1 && initialPage <= pages.length ? initialPage : 1;
+    if (clamped !== currentPage) {
+      setCurrentPage(clamped);
+    }
+  }, [initialPage, pages.length]);
 
   const handlePageChange = (nextPage: number) => {
     if (nextPage < 1 || nextPage > pages.length) return;
     setCurrentPage(nextPage);
+    onPageChange?.(nextPage);
     if (user) {
       api.recordReadingProgress(publicationId, nextPage).catch(() => {});
     }
@@ -922,6 +1178,15 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
             </button>
           </div>
 
+          {publication.abstract && (
+            <VoiceAudioPlayer
+              text={`${publication.title}. ${publication.abstract}`}
+              label="Écouter le résumé"
+              model="aura-2-agathe-fr"
+              compact
+            />
+          )}
+
           <button
             type="button"
             onClick={() => onAskAssistantFromReader(publication)}
@@ -961,24 +1226,37 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.max(80, z - 10))}
-                className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
-                aria-label="Réduire le zoom"
-              >
-                <ZoomOut className="w-4 h-4" />
-              </button>
-              <span className="font-tabular w-12 text-center">{zoom}%</span>
-              <button
-                type="button"
-                onClick={() => setZoom((z) => Math.min(140, z + 10))}
-                className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
-                aria-label="Augmenter le zoom"
-              >
-                <ZoomIn className="w-4 h-4" />
-              </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <VoiceAudioPlayer
+                text={
+                  activePageObj
+                    ? `${activePageObj.section_label ? `${activePageObj.section_label}. ` : ''}${activePageObj.content}`
+                    : publication.abstract || publication.title
+                }
+                label="Écouter cette page"
+                model="aura-2-agathe-fr"
+                darkToolbar
+              />
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.max(80, z - 10))}
+                  className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+                  aria-label="Réduire le zoom"
+                >
+                  <ZoomOut className="w-4 h-4" />
+                </button>
+                <span className="font-tabular w-12 text-center">{zoom}%</span>
+                <button
+                  type="button"
+                  onClick={() => setZoom((z) => Math.min(140, z + 10))}
+                  className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
+                  aria-label="Augmenter le zoom"
+                >
+                  <ZoomIn className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           </div>
 

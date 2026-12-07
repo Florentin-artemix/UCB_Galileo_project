@@ -22,6 +22,11 @@ import {
   HelpCircle,
   Database,
   PlusCircle,
+  Mic,
+  MicOff,
+  Volume2,
+  VolumeX,
+  Loader2,
 } from 'lucide-react';
 import {
   AppView,
@@ -32,6 +37,11 @@ import {
 } from '../types/galileo';
 import { api } from '../services/api';
 import { AcademicMarkdown } from './AcademicMarkdown';
+import {
+  FluxSpeechRecognizer,
+  FluxRecognizerStatus,
+  getOrFetchSpeechAudioUrl,
+} from '../services/voiceClient';
 
 interface AssistantViewProps {
   user: UserProfile | null;
@@ -97,8 +107,44 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
   const [renameTitle, setRenameTitle] = useState('');
   const [usedTodayCount, setUsedTodayCount] = useState<number>(user?.aiMessagesUsedToday ?? 0);
 
+  // Voice mode state (Deepgram Flux STT flux-general-multi + TTS flux-camille-fr)
+  const [voiceInputStatus, setVoiceInputStatus] = useState<FluxRecognizerStatus>('idle');
+  const [voiceInterimText, setVoiceInterimText] = useState('');
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceMuted, setVoiceMuted] = useState(false);
+  const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
+  const [loadingSpeechMsgId, setLoadingSpeechMsgId] = useState<string | null>(null);
+
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const recognizerRef = useRef<FluxSpeechRecognizer | null>(null);
+  const replyAudioRef = useRef<HTMLAudioElement | null>(null);
+  const voiceMutedRef = useRef(false);
+
+  useEffect(() => {
+    voiceMutedRef.current = voiceMuted;
+  }, [voiceMuted]);
+
+  const stopAssistantVoice = () => {
+    if (replyAudioRef.current) {
+      replyAudioRef.current.pause();
+      replyAudioRef.current.currentTime = 0;
+    }
+    setSpeakingMsgId(null);
+    setLoadingSpeechMsgId(null);
+  };
+
+  useEffect(() => {
+    return () => {
+      recognizerRef.current?.stop(false);
+      recognizerRef.current = null;
+      if (replyAudioRef.current) {
+        replyAudioRef.current.pause();
+        replyAudioRef.current.src = '';
+        replyAudioRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     setUsedTodayCount(user?.aiMessagesUsedToday ?? 0);
@@ -253,9 +299,94 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
     }
   };
 
+  const speakAssistantReply = async (msgId: string, text: string) => {
+    const cleaned = text.trim();
+    if (!cleaned) return;
+    stopAssistantVoice();
+    setVoiceError(null);
+    setLoadingSpeechMsgId(msgId);
+    try {
+      const audioUrl = await getOrFetchSpeechAudioUrl(cleaned, 'flux-camille-fr');
+      if (voiceMutedRef.current) {
+        setLoadingSpeechMsgId(null);
+        return;
+      }
+      if (!replyAudioRef.current) {
+        replyAudioRef.current = new Audio();
+      }
+      const audio = replyAudioRef.current;
+      audio.onended = () => setSpeakingMsgId(null);
+      audio.onpause = () => setSpeakingMsgId(null);
+      audio.onerror = () => {
+        setSpeakingMsgId(null);
+        setVoiceError(
+          'Impossible de lire la réponse audio. La réponse écrite reste disponible.'
+        );
+      };
+      audio.src = audioUrl;
+      audio.currentTime = 0;
+      setLoadingSpeechMsgId(null);
+      setSpeakingMsgId(msgId);
+      await audio.play();
+    } catch (err: unknown) {
+      setLoadingSpeechMsgId(null);
+      setSpeakingMsgId(null);
+      setVoiceError(
+        err instanceof Error
+          ? `${err.message} La réponse texte reste disponible.`
+          : 'La lecture vocale est temporairement indisponible. La réponse texte reste disponible.'
+      );
+    }
+  };
+
+  const handleToggleAssistantMic = async () => {
+    if (sending) return;
+    setVoiceError(null);
+
+    if (recognizerRef.current?.isActive) {
+      recognizerRef.current.stop(true);
+      return;
+    }
+
+    // Stop any currently playing assistant audio before listening (clean turn-taking)
+    stopAssistantVoice();
+    setVoiceInterimText('');
+
+    const recognizer = new FluxSpeechRecognizer({
+      onStatusChange: (status) => {
+        setVoiceInputStatus(status);
+        if (status === 'idle') {
+          setVoiceInterimText('');
+        }
+      },
+      onInterimTranscript: (interim) => {
+        setVoiceInterimText(interim);
+      },
+      onEndOfTurn: (finalTranscript) => {
+        setVoiceInterimText('');
+        handleSend(finalTranscript, undefined, { fromVoice: true });
+      },
+      onError: (msg) => {
+        setVoiceInterimText('');
+        setVoiceError(msg);
+      },
+    });
+    recognizerRef.current = recognizer;
+    await recognizer.start();
+  };
+
+  const handleMuteOrStopVoice = () => {
+    if (speakingMsgId || loadingSpeechMsgId) {
+      stopAssistantVoice();
+      return;
+    }
+    setVoiceMuted((prev) => !prev);
+  };
+
   const handleSend = async (
     promptText?: string,
-    studyTool?: 'COMPARATIVE_SYNTHESIS' | 'LITERATURE_REVIEW' | 'DEFENSE_PREP'
+    studyTool?: 'COMPARATIVE_SYNTHESIS' | 'LITERATURE_REVIEW' | 'DEFENSE_PREP',
+    options?: { fromVoice?: boolean }
   ) => {
     const textToSend = (promptText ?? inputMessage).trim();
     if (!textToSend || sending) return;
@@ -290,6 +421,15 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
       }
       const listRes = await api.listConversations();
       setConversations(listRes.items);
+
+      if (options?.fromVoice && !voiceMutedRef.current) {
+        const latestAssistantMsg = [...(res.conversation.messages || [])]
+          .reverse()
+          .find((m) => m.role === 'assistant');
+        if (latestAssistantMsg?.content) {
+          void speakAssistantReply(latestAssistantMsg.id, latestAssistantMsg.content);
+        }
+      }
     } catch (err: unknown) {
       setLastFailedPrompt(textToSend);
       setError(
@@ -775,6 +915,41 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleMuteOrStopVoice}
+                className={`px-3 py-2 text-xs font-semibold rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap border transition-colors ${
+                  speakingMsgId || loadingSpeechMsgId
+                    ? 'text-white bg-[#B91C1C] hover:bg-[#991B1B] border-[#B91C1C]'
+                    : voiceMuted
+                      ? 'text-[#667385] bg-[#F5F7FA] hover:bg-[#E8F2FA] border-[#E0E5ED]'
+                      : 'text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border-[#E0E5ED]'
+                }`}
+                title={
+                  speakingMsgId || loadingSpeechMsgId
+                    ? 'Arrêter la lecture vocale en cours'
+                    : voiceMuted
+                      ? 'Réactiver la lecture vocale automatique'
+                      : 'Couper la voix de l’assistant'
+                }
+              >
+                {speakingMsgId || loadingSpeechMsgId ? (
+                  <>
+                    <VolumeX className="w-3.5 h-3.5" />
+                    Couper la voix
+                  </>
+                ) : voiceMuted ? (
+                  <>
+                    <VolumeX className="w-3.5 h-3.5 text-[#667385]" />
+                    Voix coupée
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="w-3.5 h-3.5 text-[#1F9EA6]" />
+                    Voix active
+                  </>
+                )}
+              </button>
               {currentConversation?.messages &&
                 currentConversation.messages.length > 0 && (
                   <button
@@ -1007,6 +1182,29 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                         </span>
                         {!isUser && (
                           <div className="flex items-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                speakingMsgId === msg.id || loadingSpeechMsgId === msg.id
+                                  ? stopAssistantVoice()
+                                  : speakAssistantReply(msg.id, msg.content)
+                              }
+                              className="inline-flex items-center gap-1 hover:underline cursor-pointer"
+                            >
+                              {loadingSpeechMsgId === msg.id ? (
+                                <>
+                                  <Loader2 className="w-3 h-3 animate-spin" /> Voix…
+                                </>
+                              ) : speakingMsgId === msg.id ? (
+                                <>
+                                  <VolumeX className="w-3 h-3 text-[#B91C1C]" /> Couper
+                                </>
+                              ) : (
+                                <>
+                                  <Volume2 className="w-3 h-3 text-[#1F5294]" /> Écouter
+                                </>
+                              )}
+                            </button>
                             <button
                               type="button"
                               onClick={() => handleCopyMessage(msg.id, msg.content)}
@@ -1247,6 +1445,43 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
               </div>
             )}
 
+            {voiceInputStatus === 'listening' && (
+              <div className="px-3 py-2 rounded-xl bg-[#E8F2FA] border border-[#1F5294]/30 text-xs text-[#0F2442] flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#B91C1C] animate-pulse shrink-0" />
+                  <span className="truncate">
+                    {voiceInterimText
+                      ? `« ${voiceInterimText} »`
+                      : 'Écoute vocale active (français)… parlez, votre question sera envoyée automatiquement à la fin de votre phrase.'}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => recognizerRef.current?.stop(true)}
+                  className="text-[11px] font-semibold text-[#1F5294] hover:underline shrink-0 cursor-pointer"
+                >
+                  Envoyer maintenant
+                </button>
+              </div>
+            )}
+
+            {voiceError && (
+              <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs text-[#92400E] flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0 text-[#B45309]" />
+                  {voiceError}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setVoiceError(null)}
+                  aria-label="Fermer"
+                  className="text-[#92400E] hover:text-[#0F2442] cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
             <form
               onSubmit={(e) => {
                 e.preventDefault();
@@ -1288,6 +1523,37 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
               />
 
               <button
+                type="button"
+                disabled={sending}
+                onClick={handleToggleAssistantMic}
+                aria-label={
+                  voiceInputStatus === 'listening'
+                    ? 'Arrêter le micro'
+                    : 'Poser une question à la voix (français)'
+                }
+                title={
+                  voiceInputStatus === 'listening'
+                    ? 'Écoute en cours… cliquez pour terminer'
+                    : 'Mode vocal (Deepgram Flux STT français)'
+                }
+                className={`p-2.5 rounded-xl border shrink-0 cursor-pointer flex items-center justify-center transition-colors disabled:opacity-50 ${
+                  voiceInputStatus === 'listening'
+                    ? 'bg-[#B91C1C] border-[#B91C1C] text-white'
+                    : voiceInputStatus === 'connecting' || voiceInputStatus === 'stopping'
+                      ? 'bg-[#E8F2FA] border-[#1F5294]/40 text-[#1F5294]'
+                      : 'bg-white hover:bg-[#E8F2FA] border-[#E0E5ED] text-[#0F2442]'
+                }`}
+              >
+                {voiceInputStatus === 'connecting' || voiceInputStatus === 'stopping' ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : voiceInputStatus === 'listening' ? (
+                  <MicOff className="w-4 h-4" />
+                ) : (
+                  <Mic className="w-4 h-4 text-[#1F5294]" />
+                )}
+              </button>
+
+              <button
                 type="submit"
                 disabled={sending || !inputMessage.trim()}
                 className="px-4 py-2.5 text-xs sm:text-sm font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-xl inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 shrink-0 whitespace-nowrap"
@@ -1297,7 +1563,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
               </button>
             </form>
             <p className="text-[11px] text-[#667385] text-center">
-              Entrée pour envoyer · Maj + Entrée pour une nouvelle ligne · L’assistant connaît toute la plateforme GALILEO et tous les documents publiés.
+              Entrée pour envoyer · Maj + Entrée pour une nouvelle ligne · Micro pour parler en français · L’assistant connaît toute la plateforme GALILEO et tous les documents publiés.
             </p>
           </div>
         </section>

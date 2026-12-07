@@ -4,6 +4,14 @@ import { db } from './db.js';
 
 const TOKEN_SECRET = process.env.JWT_SECRET || '2025';
 
+export function normalizeMatricule(raw: string): string {
+  return raw.toUpperCase().replace(/[\s/.-]+/g, '');
+}
+
+export function isValidMatricule(normalized: string): boolean {
+  return /^[A-Z0-9]{4,20}$/.test(normalized);
+}
+
 export interface AuthUser {
   id: string;
   email: string;
@@ -11,6 +19,8 @@ export interface AuthUser {
   lastName: string;
   institution: string | null;
   faculty: string | null;
+  matricule: string | null;
+  status: string;
   roles: string[];
   permissions: string[];
   planCode: 'STANDARD' | 'PREMIUM';
@@ -64,11 +74,11 @@ export function verifyAuthToken(token: string): string | null {
 export function loadUserById(userId: string): AuthUser | null {
   const row = db
     .prepare(
-      `SELECT u.id, u.email, u.first_name, u.last_name, u.institution, u.faculty, u.status, u.is_demo,
+      `SELECT u.id, u.email, u.first_name, u.last_name, u.institution, u.faculty, u.matricule, u.status, u.is_demo,
               s.plan_code, s.max_attached_docs, s.daily_ai_messages
        FROM users u
        LEFT JOIN subscriptions s ON s.user_id = u.id
-       WHERE u.id = ? AND u.status = 'ACTIVE'`
+       WHERE u.id = ? AND u.status IN ('ACTIVE', 'PENDING')`
     )
     .get(userId) as
     | {
@@ -78,6 +88,7 @@ export function loadUserById(userId: string): AuthUser | null {
         last_name: string;
         institution: string | null;
         faculty: string | null;
+        matricule: string | null;
         status: string;
         is_demo: number;
         plan_code: 'STANDARD' | 'PREMIUM' | null;
@@ -122,6 +133,8 @@ export function loadUserById(userId: string): AuthUser | null {
     lastName: row.last_name,
     institution: row.institution,
     faculty: row.faculty,
+    matricule: row.matricule ?? null,
+    status: row.status,
     roles: roleRows.map((r) => r.code),
     permissions: permRows.map((p) => p.code),
     planCode: row.plan_code || 'STANDARD',
@@ -132,12 +145,63 @@ export function loadUserById(userId: string): AuthUser | null {
   };
 }
 
+// In-memory sliding-window rate limiters for authentication endpoints
+const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+const LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 10;
+const loginRateBuckets = new Map<string, number[]>();
+
+const REGISTER_RATE_LIMIT_WINDOW_MS = 60 * 60 * 1000; // 1 hour
+const REGISTER_RATE_LIMIT_MAX_ATTEMPTS = 5;
+const registerRateBuckets = new Map<string, number[]>();
+
+function checkSlidingWindowLimit(
+  buckets: Map<string, number[]>,
+  key: string,
+  windowMs: number,
+  maxAttempts: number
+): boolean {
+  const now = Date.now();
+  const windowStart = now - windowMs;
+  const timestamps = (buckets.get(key) || []).filter((t) => t > windowStart);
+  if (timestamps.length >= maxAttempts) {
+    buckets.set(key, timestamps);
+    return false;
+  }
+  timestamps.push(now);
+  buckets.set(key, timestamps);
+  return true;
+}
+
+export function checkLoginRateLimit(clientIp: string, normalizedEmail: string): boolean {
+  return checkSlidingWindowLimit(
+    loginRateBuckets,
+    `${clientIp}:${normalizedEmail}`,
+    LOGIN_RATE_LIMIT_WINDOW_MS,
+    LOGIN_RATE_LIMIT_MAX_ATTEMPTS
+  );
+}
+
+export function checkRegisterRateLimit(clientIp: string): boolean {
+  return checkSlidingWindowLimit(
+    registerRateBuckets,
+    clientIp,
+    REGISTER_RATE_LIMIT_WINDOW_MS,
+    REGISTER_RATE_LIMIT_MAX_ATTEMPTS
+  );
+}
+
+const PUBLICATION_FILE_ROUTE_REGEX = /^\/api\/v1\/publications\/[^/]+\/file$/;
+
 export function attachAuthUser(req: AuthenticatedRequest, _res: Response, next: NextFunction) {
   const authHeader = req.headers.authorization;
   let token: string | undefined;
   if (authHeader && authHeader.startsWith('Bearer ')) {
     token = authHeader.slice(7).trim();
-  } else if (typeof req.query.token === 'string') {
+  } else if (
+    req.method === 'GET' &&
+    PUBLICATION_FILE_ROUTE_REGEX.test(req.path) &&
+    typeof req.query.token === 'string'
+  ) {
     token = req.query.token;
   }
 
@@ -158,6 +222,29 @@ export function requireAuth(req: AuthenticatedRequest, res: Response, next: Next
     res.status(401).json({
       code: 'UNAUTHORIZED',
       message: 'Authentification requise pour accéder à cette ressource.',
+      timestamp: new Date().toISOString(),
+      traceId: crypto.randomUUID(),
+    });
+    return;
+  }
+  next();
+}
+
+export function requireActiveAccount(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  if (!req.user) {
+    res.status(401).json({
+      code: 'UNAUTHORIZED',
+      message: 'Authentification requise pour accéder à cette ressource.',
+      timestamp: new Date().toISOString(),
+      traceId: crypto.randomUUID(),
+    });
+    return;
+  }
+  if (req.user.status !== 'ACTIVE') {
+    res.status(403).json({
+      code: 'ACCOUNT_PENDING',
+      message:
+        'Votre compte est en attente de validation par un administrateur. Vous pouvez consulter le catalogue public en attendant son activation.',
       timestamp: new Date().toISOString(),
       traceId: crypto.randomUUID(),
     });

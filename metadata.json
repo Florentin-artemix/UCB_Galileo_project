@@ -1,6 +1,6 @@
 {
   "name": "GALILEO — Plateforme Académique & Assistant IA",
   "description": "Plateforme académique et scientifique de partage, validation, lecture et interrogation intelligente des TFC, mémoires, syllabus, projets tutorés et articles scientifiques avec assistant IA natif et forum communautaire.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

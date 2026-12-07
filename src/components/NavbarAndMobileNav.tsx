@@ -72,6 +72,9 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
     try {
       await onDemoSwitch(id);
       setPersonaModalOpen(false);
+    } catch {
+      setPersonaModalOpen(false);
+      onNavigate('LOGIN');
     } finally {
       setSwitchingId(null);
     }
@@ -125,6 +128,7 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
           >
             Assistant IA
           </button>
+          {/* Sections Forum & Événements masquées temporairement (réversible)
           <button
             type="button"
             onClick={() => onNavigate('COMMUNITY')}
@@ -147,6 +151,7 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
           >
             Actualités
           </button>
+          */}
         </nav>
 
         {/* Zone 3: 1 primary action (Account / Persona Switcher) */}
@@ -164,7 +169,7 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
       {/* MOBILE FIXED BOTTOM TAB BAR (Thumb Zone Ergonomics, <= 15% viewport height) */}
       <nav
         aria-label="Navigation principale mobile"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 backdrop-blur-md border-t border-[#E0E5ED] grid grid-cols-5 items-center px-1"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-16 bg-white/95 backdrop-blur-md border-t border-[#E0E5ED] grid grid-cols-4 items-center px-1"
       >
         <button
           type="button"
@@ -203,6 +208,7 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
           <span className="text-[10px] mt-0.5 font-semibold whitespace-nowrap">Assistant</span>
         </button>
 
+        {/* Onglet Forum masqué temporairement (réversible)
         <button
           type="button"
           onClick={() => onNavigate('COMMUNITY')}
@@ -215,6 +221,7 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
           <Users className="w-5 h-5" />
           <span className="text-[10px] mt-0.5 whitespace-nowrap">Forum</span>
         </button>
+        */}
 
         <button
           type="button"

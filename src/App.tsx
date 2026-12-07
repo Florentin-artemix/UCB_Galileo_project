@@ -1,10 +1,10 @@
-import { useState, useEffect } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import {
   AppView,
   Publication,
   UserProfile,
 } from './types/galileo';
-import { api, setApiAuthToken } from './services/api';
+import { api, getApiAuthToken, setApiAuthToken } from './services/api';
 import { NavbarAndMobileNav } from './components/NavbarAndMobileNav';
 import { HomeView, AboutView, AuthView } from './components/HomeAndAboutViews';
 import {
@@ -30,20 +30,189 @@ import {
   ModerationAndAdminView,
 } from './components/DashboardAndAdminViews';
 
+interface HistoryNavState {
+  view: AppView;
+  publicationId?: string;
+  page?: number;
+}
+
+function parsePositivePage(search: string): number {
+  try {
+    const raw = new URLSearchParams(search).get('page');
+    const parsed = raw ? Number.parseInt(raw, 10) : 1;
+    return Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+  } catch {
+    return 1;
+  }
+}
+
+function parseLocationToNavState(pathname: string, search: string): HistoryNavState {
+  const cleanPath = pathname.replace(/\/+$/, '') || '/';
+
+  if (cleanPath === '/bibliotheque') {
+    return { view: 'LIBRARY' };
+  }
+
+  const readerMatch = cleanPath.match(/^\/doc\/([^/]+)\/lire$/);
+  if (readerMatch) {
+    let pubId = readerMatch[1];
+    try {
+      pubId = decodeURIComponent(readerMatch[1]);
+    } catch {
+      // keep raw segment if malformed
+    }
+    return {
+      view: 'PDF_READER',
+      publicationId: pubId,
+      page: parsePositivePage(search),
+    };
+  }
+
+  const detailMatch = cleanPath.match(/^\/doc\/([^/]+)$/);
+  if (detailMatch) {
+    let pubId = detailMatch[1];
+    try {
+      pubId = decodeURIComponent(detailMatch[1]);
+    } catch {
+      // keep raw segment if malformed
+    }
+    return {
+      view: 'PUBLICATION_DETAIL',
+      publicationId: pubId,
+    };
+  }
+
+  return { view: 'HOME' };
+}
+
+function buildUrlForNavState(state: HistoryNavState): string {
+  if (state.view === 'LIBRARY') {
+    return '/bibliotheque';
+  }
+  if (state.view === 'PUBLICATION_DETAIL' && state.publicationId) {
+    return `/doc/${encodeURIComponent(state.publicationId)}`;
+  }
+  if (state.view === 'PDF_READER' && state.publicationId) {
+    const page = Math.max(1, state.page || 1);
+    return `/doc/${encodeURIComponent(state.publicationId)}/lire?page=${page}`;
+  }
+  return '/';
+}
+
 export default function App() {
-  const [currentView, setCurrentView] = useState<AppView>('HOME');
+  const [initialNav] = useState<HistoryNavState>(() =>
+    typeof window !== 'undefined'
+      ? parseLocationToNavState(window.location.pathname, window.location.search)
+      : { view: 'HOME' }
+  );
+
+  const [currentView, setCurrentView] = useState<AppView>(initialNav.view);
   const [user, setUser] = useState<UserProfile | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(() =>
+    Boolean(getApiAuthToken())
+  );
   const [publications, setPublications] = useState<Publication[]>([]);
   const [favoriteIds, setFavoriteIds] = useState<Set<string>>(new Set());
 
-  const [selectedPublicationId, setSelectedPublicationId] = useState<string>('pub-dist-sys');
-  const [readerInitialPage, setReaderInitialPage] = useState<number>(1);
+  const [selectedPublicationId, setSelectedPublicationId] = useState<string>(
+    initialNav.publicationId || 'pub-dist-sys'
+  );
+  const [readerInitialPage, setReaderInitialPage] = useState<number>(initialNav.page || 1);
   const [activeConversationId, setActiveConversationId] = useState<string | null>('conv-demo-1');
   const [selectedTopicId, setSelectedTopicId] = useState<string>('topic-memoire');
   const [selectedEventId, setSelectedEventId] = useState<string>('evt-bukavu-1');
+  const [postLoginTarget, setPostLoginTarget] = useState<HistoryNavState | null>(null);
 
   // Modal state for Parcours A ("Ajouter au chat" from Library / Home cards)
   const [attachingPublication, setAttachingPublication] = useState<Publication | null>(null);
+
+  const navigateTo = useCallback(
+    (
+      nextView: AppView,
+      opts?: { publicationId?: string; page?: number; replace?: boolean }
+    ) => {
+      const nextPubId = opts?.publicationId ?? selectedPublicationId;
+      const nextPage =
+        opts?.page ?? (nextView === 'PDF_READER' ? readerInitialPage : 1);
+
+      if (opts?.publicationId) {
+        setSelectedPublicationId(opts.publicationId);
+      }
+      if (nextView === 'PDF_READER') {
+        setReaderInitialPage(Math.max(1, nextPage));
+      }
+      setCurrentView(nextView);
+
+      if (typeof window !== 'undefined') {
+        const nextState: HistoryNavState = {
+          view: nextView,
+          ...(nextView === 'PUBLICATION_DETAIL' || nextView === 'PDF_READER'
+            ? { publicationId: nextPubId }
+            : {}),
+          ...(nextView === 'PDF_READER' ? { page: Math.max(1, nextPage) } : {}),
+        };
+        const targetUrl = buildUrlForNavState(nextState);
+        if (opts?.replace) {
+          window.history.replaceState(nextState, '', targetUrl);
+        } else {
+          window.history.pushState(nextState, '', targetUrl);
+        }
+      }
+    },
+    [selectedPublicationId, readerInitialPage]
+  );
+
+  const handleReaderPageChange = useCallback(
+    (nextPage: number) => {
+      const safePage = Math.max(1, nextPage);
+      setReaderInitialPage(safePage);
+      if (typeof window !== 'undefined') {
+        const nextState: HistoryNavState = {
+          view: 'PDF_READER',
+          publicationId: selectedPublicationId,
+          page: safePage,
+        };
+        window.history.replaceState(nextState, '', buildUrlForNavState(nextState));
+      }
+    },
+    [selectedPublicationId]
+  );
+
+  // Seed initial history.state and listen to browser/Android back-forward navigation (popstate)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+
+    const currentParsed = parseLocationToNavState(
+      window.location.pathname,
+      window.location.search
+    );
+    window.history.replaceState(
+      currentParsed,
+      '',
+      buildUrlForNavState(currentParsed)
+    );
+
+    const handlePopState = (event: PopStateEvent) => {
+      const rawState = event.state as HistoryNavState | null;
+      const target =
+        rawState && rawState.view
+          ? rawState
+          : parseLocationToNavState(window.location.pathname, window.location.search);
+
+      if (target.publicationId) {
+        setSelectedPublicationId(target.publicationId);
+      }
+      if (typeof target.page === 'number' && target.page >= 1) {
+        setReaderInitialPage(target.page);
+      } else if (target.view === 'PDF_READER') {
+        setReaderInitialPage(parsePositivePage(window.location.search));
+      }
+      setCurrentView(target.view);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   const refreshCatalog = async () => {
     try {
@@ -67,17 +236,34 @@ export default function App() {
     }
   };
 
-  // Initialize with Aline K. (Membre Standard) so the user can immediately experience Member & Chat features, or switch to Visitor / Premium / Moderator / Admin in 1 click
+  // Restore active session token if present (so pasted /doc/:id/lire?page=N links stay logged in),
+  // otherwise attempt demo switch only when DEMO_MODE is explicitly enabled on the server.
   useEffect(() => {
     const boot = async () => {
       await refreshCatalog();
+      const storedToken = getApiAuthToken();
+      if (storedToken) {
+        try {
+          const me = await api.getMe();
+          if (me.user) {
+            setUser(me.user);
+            await refreshFavorites(me.user);
+            setRestoringSession(false);
+            return;
+          }
+          setApiAuthToken(null);
+        } catch {
+          setApiAuthToken(null);
+        }
+      }
+      setRestoringSession(false);
       try {
         const res = await api.demoSwitch('user-aline');
         setApiAuthToken(res.token);
         setUser(res.user);
         await refreshFavorites(res.user);
       } catch {
-        // ignore
+        // DEMO_MODE is disabled by default; remain in public Visitor mode
       }
     };
     boot();
@@ -89,11 +275,11 @@ export default function App() {
     setUser(res.user);
     await refreshFavorites(res.user);
     if (res.user?.roles.includes('ADMIN') || res.user?.roles.includes('MODERATOR')) {
-      setCurrentView('MODERATION_ADMIN');
+      navigateTo('MODERATION_ADMIN');
     } else if (!res.user && currentView === 'PDF_READER') {
-      setCurrentView('PUBLICATION_DETAIL');
+      navigateTo('PUBLICATION_DETAIL', { publicationId: selectedPublicationId });
     } else if (!res.user && ['DASHBOARD', 'MODERATION_ADMIN', 'SUBMIT_WORK'].includes(currentView)) {
-      setCurrentView('HOME');
+      navigateTo('HOME');
     }
   };
 
@@ -102,15 +288,15 @@ export default function App() {
     setUser(null);
     setFavoriteIds(new Set());
     if (currentView === 'PDF_READER') {
-      setCurrentView('PUBLICATION_DETAIL');
+      navigateTo('PUBLICATION_DETAIL', { publicationId: selectedPublicationId });
     } else {
-      setCurrentView('HOME');
+      navigateTo('HOME');
     }
   };
 
   const handleToggleFavorite = async (pubId: string) => {
     if (!user) {
-      setCurrentView('LOGIN');
+      navigateTo('LOGIN');
       return;
     }
     const next = new Set(favoriteIds);
@@ -128,7 +314,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#F5F7FA] text-[#0F2442]">
       <NavbarAndMobileNav
         currentView={currentView}
-        onNavigate={setCurrentView}
+        onNavigate={(view) => navigateTo(view)}
         user={user}
         onDemoSwitch={handleDemoSwitch}
         onLogout={handleLogout}
@@ -139,14 +325,13 @@ export default function App() {
           <HomeView
             publications={publications}
             user={user}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
             onSelectPublication={(id) => {
-              setSelectedPublicationId(id);
-              setCurrentView('PUBLICATION_DETAIL');
+              navigateTo('PUBLICATION_DETAIL', { publicationId: id });
             }}
             onAskAboutPublication={(pub) => {
               if (!user) {
-                setCurrentView('LOGIN');
+                navigateTo('LOGIN');
                 return;
               }
               setAttachingPublication(pub);
@@ -160,26 +345,24 @@ export default function App() {
             favoriteIds={favoriteIds}
             onToggleFavorite={handleToggleFavorite}
             onSelectPublication={(id) => {
-              setSelectedPublicationId(id);
-              setCurrentView('PUBLICATION_DETAIL');
+              navigateTo('PUBLICATION_DETAIL', { publicationId: id });
             }}
             onOpenReader={(id, page = 1) => {
               if (!user) {
-                setCurrentView('LOGIN');
+                setPostLoginTarget({ view: 'PDF_READER', publicationId: id, page });
+                navigateTo('LOGIN');
                 return;
               }
-              setSelectedPublicationId(id);
-              setReaderInitialPage(page);
-              setCurrentView('PDF_READER');
+              navigateTo('PDF_READER', { publicationId: id, page });
             }}
             onAttachToChat={(pub) => {
               if (!user) {
-                setCurrentView('LOGIN');
+                navigateTo('LOGIN');
                 return;
               }
               setAttachingPublication(pub);
             }}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
           />
         )}
 
@@ -189,42 +372,63 @@ export default function App() {
             user={user}
             isFavorite={favoriteIds.has(selectedPublicationId)}
             onToggleFavorite={handleToggleFavorite}
-            onBack={() => setCurrentView('LIBRARY')}
+            onBack={() => navigateTo('LIBRARY')}
             onOpenReader={(id, page = 1) => {
               if (!user) {
-                setCurrentView('LOGIN');
+                setPostLoginTarget({ view: 'PDF_READER', publicationId: id, page });
+                navigateTo('LOGIN');
                 return;
               }
-              setSelectedPublicationId(id);
-              setReaderInitialPage(page);
-              setCurrentView('PDF_READER');
+              navigateTo('PDF_READER', { publicationId: id, page });
             }}
             onDiscussWork={(pub) => {
               if (!user) {
-                setCurrentView('LOGIN');
+                setPostLoginTarget({ view: 'PUBLICATION_DETAIL', publicationId: pub.id });
+                navigateTo('LOGIN');
                 return;
               }
               setAttachingPublication(pub);
             }}
-            onNavigateLogin={() => setCurrentView('LOGIN')}
+            onNavigateLogin={() => {
+              setPostLoginTarget({
+                view: 'PUBLICATION_DETAIL',
+                publicationId: selectedPublicationId,
+              });
+              navigateTo('LOGIN');
+            }}
           />
         )}
 
-        {currentView === 'PDF_READER' && (
-          <PdfReaderView
-            publicationId={selectedPublicationId}
-            initialPage={readerInitialPage}
-            user={user}
-            onBack={() => setCurrentView('PUBLICATION_DETAIL')}
-            onAskAssistantFromReader={(pub) => setAttachingPublication(pub)}
-            onNavigateLogin={() => setCurrentView('LOGIN')}
-          />
-        )}
+        {currentView === 'PDF_READER' &&
+          (restoringSession ? (
+            <div className="max-w-6xl mx-auto px-4 sm:px-8 py-12 text-center text-sm text-[#667385]">
+              Ouverture du lecteur documentaire sécurisé…
+            </div>
+          ) : (
+            <PdfReaderView
+              publicationId={selectedPublicationId}
+              initialPage={readerInitialPage}
+              user={user}
+              onBack={() =>
+                navigateTo('PUBLICATION_DETAIL', { publicationId: selectedPublicationId })
+              }
+              onPageChange={handleReaderPageChange}
+              onAskAssistantFromReader={(pub) => setAttachingPublication(pub)}
+              onNavigateLogin={() => {
+                setPostLoginTarget({
+                  view: 'PDF_READER',
+                  publicationId: selectedPublicationId,
+                  page: readerInitialPage,
+                });
+                navigateTo('LOGIN');
+              }}
+            />
+          ))}
 
         {currentView === 'SUBMIT_WORK' && (
           <SubmitWorkView
             user={user}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
             onSubmitted={refreshCatalog}
           />
         )}
@@ -235,15 +439,12 @@ export default function App() {
             activeConversationId={activeConversationId}
             onSelectConversationId={setActiveConversationId}
             allPublications={publications}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
             onOpenReaderAtPage={(pubId, page) => {
-              setSelectedPublicationId(pubId);
-              setReaderInitialPage(page);
-              setCurrentView('PDF_READER');
+              navigateTo('PDF_READER', { publicationId: pubId, page });
             }}
             onOpenPublicationDetail={(pubId) => {
-              setSelectedPublicationId(pubId);
-              setCurrentView('PUBLICATION_DETAIL');
+              navigateTo('PUBLICATION_DETAIL', { publicationId: pubId });
             }}
           />
         )}
@@ -254,9 +455,9 @@ export default function App() {
             selectedTopicId={selectedTopicId}
             onSelectTopic={(id) => {
               setSelectedTopicId(id);
-              setCurrentView('TOPIC_DETAIL');
+              navigateTo('TOPIC_DETAIL');
             }}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
           />
         )}
 
@@ -264,17 +465,17 @@ export default function App() {
           <TopicDetailView
             topicId={selectedTopicId}
             user={user}
-            onBack={() => setCurrentView('COMMUNITY')}
-            onNavigateLogin={() => setCurrentView('LOGIN')}
+            onBack={() => navigateTo('COMMUNITY')}
+            onNavigateLogin={() => navigateTo('LOGIN')}
           />
         )}
 
         {currentView === 'NEW_TOPIC' && (
           <NewTopicView
-            onBack={() => setCurrentView('COMMUNITY')}
+            onBack={() => navigateTo('COMMUNITY')}
             onCreated={(topicId) => {
               setSelectedTopicId(topicId);
-              setCurrentView('TOPIC_DETAIL');
+              navigateTo('TOPIC_DETAIL');
             }}
           />
         )}
@@ -283,7 +484,7 @@ export default function App() {
           <BlogAndEventsView
             onSelectEvent={(evtId) => {
               setSelectedEventId(evtId);
-              setCurrentView('EVENT_DETAIL');
+              navigateTo('EVENT_DETAIL');
             }}
           />
         )}
@@ -292,8 +493,8 @@ export default function App() {
           <EventDetailView
             eventId={selectedEventId}
             user={user}
-            onBack={() => setCurrentView('BLOG_EVENTS')}
-            onNavigateLogin={() => setCurrentView('LOGIN')}
+            onBack={() => navigateTo('BLOG_EVENTS')}
+            onNavigateLogin={() => navigateTo('LOGIN')}
           />
         )}
 
@@ -301,22 +502,19 @@ export default function App() {
           <PremiumOfferView
             user={user}
             onUserUpdated={setUser}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
           />
         )}
 
         {currentView === 'DASHBOARD' && (
           <PersonalDashboardView
             user={user}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
             onSelectPublication={(id) => {
-              setSelectedPublicationId(id);
-              setCurrentView('PUBLICATION_DETAIL');
+              navigateTo('PUBLICATION_DETAIL', { publicationId: id });
             }}
             onOpenReader={(id, page = 1) => {
-              setSelectedPublicationId(id);
-              setReaderInitialPage(page);
-              setCurrentView('PDF_READER');
+              navigateTo('PDF_READER', { publicationId: id, page });
             }}
             onUserUpdated={setUser}
           />
@@ -325,26 +523,33 @@ export default function App() {
         {currentView === 'MODERATION_ADMIN' && (
           <ModerationAndAdminView
             user={user}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
             onOpenReader={(id, page = 1) => {
-              setSelectedPublicationId(id);
-              setReaderInitialPage(page);
-              setCurrentView('PDF_READER');
+              navigateTo('PDF_READER', { publicationId: id, page });
             }}
             onCatalogChanged={refreshCatalog}
           />
         )}
 
-        {currentView === 'ABOUT' && <AboutView onNavigate={setCurrentView} />}
+        {currentView === 'ABOUT' && <AboutView onNavigate={(view) => navigateTo(view)} />}
 
         {(currentView === 'LOGIN' || currentView === 'REGISTER') && (
           <AuthView
             mode={currentView}
-            onNavigate={setCurrentView}
+            onNavigate={(view) => navigateTo(view)}
             onSuccess={async (loggedInUser) => {
               setUser(loggedInUser);
               await refreshFavorites(loggedInUser);
-              setCurrentView('DASHBOARD');
+              if (postLoginTarget) {
+                const target = postLoginTarget;
+                setPostLoginTarget(null);
+                navigateTo(target.view, {
+                  publicationId: target.publicationId,
+                  page: target.page,
+                });
+              } else {
+                navigateTo('DASHBOARD');
+              }
             }}
           />
         )}
@@ -360,28 +565,30 @@ export default function App() {
           <div className="flex items-center gap-6">
             <button
               type="button"
-              onClick={() => setCurrentView('ABOUT')}
+              onClick={() => navigateTo('ABOUT')}
               className="hover:text-[#0F2442] cursor-pointer"
             >
               À propos & Charte
             </button>
             <button
               type="button"
-              onClick={() => setCurrentView('LIBRARY')}
+              onClick={() => navigateTo('LIBRARY')}
               className="hover:text-[#0F2442] cursor-pointer"
             >
               Bibliothèque
             </button>
+            {/* Lien Communauté masqué temporairement (réversible)
             <button
               type="button"
-              onClick={() => setCurrentView('COMMUNITY')}
+              onClick={() => navigateTo('COMMUNITY')}
               className="hover:text-[#0F2442] cursor-pointer"
             >
               Communauté
             </button>
+            */}
             <button
               type="button"
-              onClick={() => setCurrentView('PREMIUM')}
+              onClick={() => navigateTo('PREMIUM')}
               className="hover:text-[#0F2442] cursor-pointer"
             >
               Offre Premium
@@ -398,9 +605,9 @@ export default function App() {
         onSuccessOpenChat={(convId) => {
           setAttachingPublication(null);
           setActiveConversationId(convId);
-          setCurrentView('ASSISTANT');
+          navigateTo('ASSISTANT');
         }}
-        onNavigateLogin={() => setCurrentView('LOGIN')}
+        onNavigateLogin={() => navigateTo('LOGIN')}
       />
     </div>
   );

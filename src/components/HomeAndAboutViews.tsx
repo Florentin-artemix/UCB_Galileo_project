@@ -89,7 +89,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           <div className="lg:col-span-5 flex">
             <div className="relative w-full rounded-2xl overflow-hidden border border-white/15 bg-[#192638] min-h-[260px]">
               <img
-                src="/src/assets/images/galileo_hero_campus_1794249580666.jpg"
+                src="/src/assets/images/galileo_hero_campus_1794249580666.webp"
                 alt="Salle de lecture et de recherche universitaire GALILEO"
                 referrerPolicy="no-referrer"
                 className="w-full h-full object-cover"
@@ -124,7 +124,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <div className="bg-white rounded-xl border border-[#E0E5ED] p-6 flex flex-col justify-between">
             <div>
               <span className="font-tabular text-xs font-semibold text-[#1F5294]">
@@ -147,6 +147,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             </button>
           </div>
 
+          {/* Tuile Forum masquée temporairement (réversible)
           <div className="bg-white rounded-xl border border-[#E0E5ED] p-6 flex flex-col justify-between">
             <div>
               <span className="font-tabular text-xs font-semibold text-[#1F5294]">
@@ -168,11 +169,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <ArrowRight className="w-3.5 h-3.5" />
             </button>
           </div>
+          */}
 
           <div className="bg-white rounded-xl border border-[#E0E5ED] p-6 flex flex-col justify-between">
             <div>
               <span className="font-tabular text-xs font-semibold text-[#1F9EA6]">
-                03. INTELLIGENCE ARTIFICIELLE NATIVE
+                02. INTELLIGENCE ARTIFICIELLE NATIVE
               </span>
               <h3 className="text-lg font-bold text-[#0F2442] mt-2">
                 Assistant à deux niveaux de lecture
@@ -369,6 +371,7 @@ export const AboutView: React.FC<{ onNavigate: (view: AppView) => void }> = ({
           >
             Explorer la bibliothèque
           </button>
+          {/* Lien Forum masqué temporairement (réversible)
           <button
             type="button"
             onClick={() => onNavigate('COMMUNITY')}
@@ -376,6 +379,7 @@ export const AboutView: React.FC<{ onNavigate: (view: AppView) => void }> = ({
           >
             Accéder au Forum GALILEO
           </button>
+          */}
         </div>
       </div>
     </div>
@@ -389,14 +393,16 @@ interface AuthViewProps {
 }
 
 export const AuthView: React.FC<AuthViewProps> = ({ mode, onNavigate, onSuccess }) => {
+  const [accountType, setAccountType] = useState<'STUDENT' | 'TEACHER' | 'RESEARCHER' | 'OTHER'>('STUDENT');
+  const [matricule, setMatricule] = useState('');
   const [firstName, setFirstName] = useState('');
   const [lastName, setLastName] = useState('');
-  const [institution, setInstitution] = useState('Université Officielle de Bukavu');
+  const [institution, setInstitution] = useState('Université Catholique de Bukavu');
   const [faculty, setFaculty] = useState('Faculté des Sciences');
-  const [email, setEmail] = useState(mode === 'LOGIN' ? 'aline.k@galileo-edu.org' : '');
-  const [password, setPassword] = useState(mode === 'LOGIN' ? 'Galileo2026!' : '');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
-  const [acceptedCharter, setAcceptedCharter] = useState(true);
+  const [acceptedCharter, setAcceptedCharter] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -429,6 +435,8 @@ export const AuthView: React.FC<AuthViewProps> = ({ mode, onNavigate, onSuccess 
           password,
           institution,
           faculty,
+          accountType,
+          ...(accountType === 'STUDENT' ? { matricule } : {}),
         });
         setApiAuthToken(res.token);
         onSuccess(res.user);
@@ -456,9 +464,10 @@ export const AuthView: React.FC<AuthViewProps> = ({ mode, onNavigate, onSuccess 
             </p>
           </div>
           <div className="pt-8 border-t border-white/10 text-xs text-[#D6E0ED] space-y-1">
-            <p className="font-semibold text-white">Compte de démonstration pré-rempli :</p>
-            <p>E-mail : aline.k@galileo-edu.org</p>
-            <p>Mot de passe : Galileo2026!</p>
+            <p className="font-semibold text-white">Accès académique vérifié</p>
+            <p>
+              Les étudiants UCB s’inscrivent avec leur numéro matricule. Les comptes enseignants, chercheurs et externes sont activés après vérification par l’administration.
+            </p>
           </div>
         </div>
 
@@ -483,6 +492,49 @@ export const AuthView: React.FC<AuthViewProps> = ({ mode, onNavigate, onSuccess 
           <form onSubmit={handleSubmit} className="mt-6 space-y-4">
             {mode === 'REGISTER' && (
               <>
+                <div>
+                  <label className="block text-xs font-semibold text-[#0F2442] mb-1">
+                    Type de compte
+                  </label>
+                  <select
+                    value={accountType}
+                    onChange={(e) =>
+                      setAccountType(
+                        e.target.value as 'STUDENT' | 'TEACHER' | 'RESEARCHER' | 'OTHER'
+                      )
+                    }
+                    className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#E0E5ED] bg-white focus:outline-none focus:border-[#1F5294]"
+                  >
+                    <option value="STUDENT">Étudiant UCB</option>
+                    <option value="TEACHER">Enseignant</option>
+                    <option value="RESEARCHER">Chercheur</option>
+                    <option value="OTHER">Autre</option>
+                  </select>
+                </div>
+
+                {accountType === 'STUDENT' ? (
+                  <div>
+                    <label className="block text-xs font-semibold text-[#0F2442] mb-1">
+                      Numéro matricule UCB
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={matricule}
+                      onChange={(e) => setMatricule(e.target.value)}
+                      placeholder="Ex. 05/24.13730"
+                      className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#E0E5ED] focus:outline-none focus:border-[#1F5294]"
+                    />
+                    <p className="mt-1 text-[11px] text-[#667385]">
+                      Il figure sur votre carte d'étudiant, par exemple 05/24.13730.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="p-3 rounded-lg bg-[#F5F7FA] border border-[#E0E5ED] text-xs text-[#667385]">
+                    Les comptes enseignants, chercheurs et externes ne requièrent pas de numéro matricule. Votre compte sera créé en attente de validation : vous pourrez consulter le catalogue public immédiatement, puis l’assistant IA et les fonctions vocales dès activation par l’administration.
+                  </div>
+                )}
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
                     <label className="block text-xs font-semibold text-[#0F2442] mb-1">
