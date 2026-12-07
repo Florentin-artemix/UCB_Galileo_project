@@ -1,0 +1,7 @@
+# D4 — priorité de performance/recherche, mesures initiales
+Base isolée M1 du 7 décembre 2026. Aucun accès externe, clé API fictive exclusivement et fetch intercepté. Les données sont synthétiques et temporaires.
+
+1. Initial JS : 909,28 kB (gzip 255,89 kB), CSS 74,36 kB (16,57 kB gzip). Toutes vues importées statiquement -> chargement différé des espaces non accueil.
+2. Catalogue SQL LIKE chaîne entière, accents sensibles, sans pertinence, toutes lignes renvoyées : sur 2 000 notices fictives, « reseaux quasar » et « algorithme réseaux » 0 résultat malgré une notice connue ; « notice » renvoie 1999 résultats, 2 408 598 octets JSON. Index local FTS5 unicode61, termes indépendants, préfixes, pertinence BM25 et pagination optionnelle 24 pour l'UI. Garder compatibilité des API non paginées existantes et explicitement ordres date/titre.
+3. Assistant : 1 757 449 caractères d'entrée (hors instructions), 1 851 734 octets, environ 318 ms de préparation/réponse simulée sur 8 000 pages. Répertoire complet transmet chaque résumé et lecture matérialise toutes pages. Sélection locale FTS5 sur tous documents publiés + notices pertinentes; limite des passages, des résumés et de l'historique. Conserver identifiants et numéros physiques.
+Objectifs : réduire d'au moins 50 % entrée JS initiale, de 90 % JSON catalogue large et de 90 % contexte du corpus fictif; maintenir retour des preuves attendues sur le corpus. Mesure avant/après via même script. Ces mesures ne sont ni des coûts API facturés ni une simulation représentative exhaustive de qualité académique réelle.

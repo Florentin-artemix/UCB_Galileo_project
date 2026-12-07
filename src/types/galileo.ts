@@ -1,8 +1,17 @@
 export type RoleCode = 'VISITOR' | 'MEMBER' | 'MODERATOR' | 'ADMIN';
 export type PlanCode = 'STANDARD' | 'PREMIUM';
+export type AssistantModelChoice = 'DEFAULT' | 'SOL' | 'TERRA';
+export const PREMIUM_ASSISTANT_MODELS = {
+  SOL: { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol' },
+  TERRA: { id: 'gpt-6.1-terra', label: 'GPT-6.1 Terra' },
+} as const;
+export function assistantModelLabel(model: string): string {
+  if (model === 'gpt-6-luna') return 'GPT-6 Luna';
+  return Object.values(PREMIUM_ASSISTANT_MODELS).find(item => item.id === model)?.label || model;
+}
 export type AccountType = 'STUDENT' | 'TEACHER' | 'RESEARCHER' | 'OTHER';
 export type WorkType = 'TFC' | 'MEMOIRE' | 'PROJET_TUTORE' | 'SYLLABUS' | 'ARTICLE';
-export type PublicationStatus = 'en_attente_validation' | 'publié' | 'rejeté';
+export type PublicationStatus = 'en_attente_validation' | 'corrections_demandees' | 'publié' | 'rejeté';
 
 export interface UserProfile {
   id: string;
@@ -38,6 +47,7 @@ export interface Publication {
   status: PublicationStatus;
   extraction_status: 'non_tentée' | 'extraite' | 'validée';
   rejection_reason?: string | null;
+  probably_scanned?: number;
   submitted_by?: string | null;
   validated_by?: string | null;
   validated_at?: string | null;
@@ -46,6 +56,13 @@ export interface Publication {
   last_read_at?: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface PublicationDecision {
+  id: string;
+  action: 'SUBMITTED' | 'CORRECTIONS_REQUESTED' | 'RESUBMITTED' | 'APPROVED' | 'REJECTED';
+  reason: string | null;
+  created_at: string;
 }
 
 export interface PublicationPage {
@@ -60,6 +77,7 @@ export interface MessageSource {
   publication_id: string;
   publication_title: string;
   page_number: number | null;
+  source_kind?: 'CITATION' | 'SUGGESTION';
   section_label: string | null;
   excerpt: string | null;
 }
@@ -84,6 +102,7 @@ export interface ChatMessage {
   content: string;
   status: string;
   created_at: string;
+  model_used?: string | null;
   sources?: MessageSource[];
 }
 
@@ -199,11 +218,12 @@ export interface AuditLogItem {
 }
 
 export interface AISettingsView {
-  provider: 'GEMINI' | 'OPENAI' | 'ANTHROPIC' | 'CUSTOM';
+  provider: 'OPENAI' | 'ANTHROPIC' | 'CUSTOM';
   model: string;
   baseUrl: string;
   timeoutSeconds: number;
   maskedKey: string;
+  usage?: { totalCalls: number; successCalls: number; errorCalls: number; inputTokens: number; outputTokens: number; cachedInputTokens: number; reasoningTokens: number; totalTokens: number };
   updatedBy: string | null;
   updatedAt: string;
 }
@@ -235,6 +255,7 @@ export type AppView =
   | 'EVENT_DETAIL'
   | 'PREMIUM'
   | 'DASHBOARD'
+  | 'OFFLINE_LIBRARY'
   | 'MODERATION_ADMIN'
   | 'ABOUT'
   | 'LOGIN'

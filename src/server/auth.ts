@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { db } from './db.js';
+import { getAiMessagesUsedToday } from './dailyUsage.js';
 
 const TOKEN_SECRET = process.env.JWT_SECRET || '2025';
 
@@ -78,6 +79,9 @@ export function loadUserById(userId: string): AuthUser | null {
               s.plan_code, s.max_attached_docs, s.daily_ai_messages
        FROM users u
        LEFT JOIN subscriptions s ON s.user_id = u.id
+         AND s.status = 'ACTIVE'
+         AND datetime(s.starts_at) <= datetime('now')
+         AND (s.ends_at IS NULL OR datetime(s.ends_at) > datetime('now'))
        WHERE u.id = ? AND u.status IN ('ACTIVE', 'PENDING')`
     )
     .get(userId) as
@@ -97,7 +101,7 @@ export function loadUserById(userId: string): AuthUser | null {
       }
     | undefined;
 
-  if (!row) return null;
+  if (!row || (process.env.NODE_ENV === 'production' && row.is_demo)) return null;
 
   const roleRows = db
     .prepare(
@@ -116,16 +120,6 @@ export function loadUserById(userId: string): AuthUser | null {
     )
     .all(userId) as Array<{ code: string }>;
 
-  const todayPrefix = new Date().toISOString().slice(0, 10);
-  const usedTodayRow = db
-    .prepare(
-      `SELECT COUNT(*) as c
-       FROM messages m
-       INNER JOIN conversations conv ON conv.id = m.conversation_id
-       WHERE conv.user_id = ? AND m.role = 'user' AND m.created_at >= ?`
-    )
-    .get(userId, `${todayPrefix}T00:00:00.000Z`) as { c: number } | undefined;
-
   return {
     id: row.id,
     email: row.email,
@@ -138,9 +132,9 @@ export function loadUserById(userId: string): AuthUser | null {
     roles: roleRows.map((r) => r.code),
     permissions: permRows.map((p) => p.code),
     planCode: row.plan_code || 'STANDARD',
-    maxAttachedDocs: row.max_attached_docs ?? 2,
-    dailyAiMessages: row.daily_ai_messages ?? 30,
-    aiMessagesUsedToday: usedTodayRow?.c ?? 0,
+    maxAttachedDocs: row.status === 'PENDING' ? 0 : row.max_attached_docs ?? 2,
+    dailyAiMessages: row.status === 'PENDING' ? 0 : row.daily_ai_messages ?? 30,
+    aiMessagesUsedToday: getAiMessagesUsedToday(userId),
     isDemo: Boolean(row.is_demo),
   };
 }

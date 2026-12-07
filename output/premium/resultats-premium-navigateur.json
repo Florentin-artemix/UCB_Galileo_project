@@ -1,0 +1,56 @@
+{
+  "results": [
+    {
+      "name": "Standard : choix absent et Luna uniquement",
+      "status": "PASS"
+    },
+    {
+      "name": "Premium mobile : 3 choix, Luna sélectionné par défaut",
+      "status": "PASS"
+    },
+    {
+      "name": "Premium : choix verrouillé pendant connexion dictée simulée puis réactivé",
+      "status": "PASS"
+    },
+    {
+      "name": "Premium : Sol réellement transmis et réponse identifiée",
+      "status": "PASS"
+    },
+    {
+      "name": "Premium : Terra réellement transmis et réponse identifiée",
+      "status": "PASS"
+    },
+    {
+      "name": "Premium : retour Luna et quota +1 par réponse, même conversation",
+      "status": "PASS"
+    },
+    {
+      "name": "Persistance : rechargement et identité de chaque réponse (bureau)",
+      "status": "PASS"
+    }
+  ],
+  "errors": [],
+  "blocked": 3,
+  "calls": [
+    {
+      "question": "AUDIT-STANDARD-LUNA",
+      "model": "gpt-6-luna"
+    },
+    {
+      "question": "AUDIT-PREMIUM-LUNA",
+      "model": "gpt-6-luna"
+    },
+    {
+      "question": "AUDIT-PREMIUM-SOL",
+      "model": "gpt-6.2-sol"
+    },
+    {
+      "question": "AUDIT-PREMIUM-TERRA",
+      "model": "gpt-6.1-terra"
+    },
+    {
+      "question": "AUDIT-PREMIUM-RETURN",
+      "model": "gpt-6-luna"
+    }
+  ]
+}

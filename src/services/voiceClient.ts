@@ -1,37 +1,76 @@
-import { api, VoiceTtsModel } from './api';
+import { api, getApiAuthToken, VoiceTtsModel } from './api';
 
-// Client-side in-memory cache of generated Blob URLs so replaying the same text is instant
-const clientAudioUrlCache = new Map<string, string>();
+type SpeechAudio = { url: string; sizeBytes: number };
+// Session-scoped: generated audio is never shared across account changes.
+const clientAudioUrlCache = new Map<string, SpeechAudio>();
+let cachedSession: string | null = null;
 
 export async function getOrFetchSpeechAudioUrl(
   text: string,
   model: VoiceTtsModel = 'aura-2-agathe-fr'
-): Promise<string> {
+): Promise<SpeechAudio> {
   const trimmed = text.trim();
-  if (!trimmed) {
-    throw new Error('Aucun texte disponible pour la lecture vocale.');
+  if (!trimmed) throw new Error('Aucun texte disponible pour la lecture vocale.');
+  const session = getApiAuthToken();
+  if (cachedSession !== session) {
+    for (const item of clientAudioUrlCache.values()) URL.revokeObjectURL(item.url);
+    clientAudioUrlCache.clear();
+    cachedSession = session;
   }
-
+  if (!session) throw new Error('Connectez-vous pour utiliser la lecture vocale.');
   const cacheKey = `${model}::${trimmed}`;
   const existing = clientAudioUrlCache.get(cacheKey);
-  if (existing) {
-    return existing;
-  }
-
+  if (existing) return existing;
   const blob = await api.voiceSpeak(trimmed, model);
-  const url = URL.createObjectURL(blob);
-
-  // Keep memory cache bounded
+  if (getApiAuthToken() !== session) throw new Error('La session a changé. Relancez la lecture.');
+  const item = { url: URL.createObjectURL(blob), sizeBytes: blob.size };
+  const concurrent = clientAudioUrlCache.get(cacheKey);
+  if (concurrent) {
+    URL.revokeObjectURL(item.url);
+    return concurrent;
+  }
   if (clientAudioUrlCache.size >= 40) {
-    const oldest = clientAudioUrlCache.entries().next().value as [string, string] | undefined;
+    const oldest = clientAudioUrlCache.entries().next().value;
     if (oldest) {
-      URL.revokeObjectURL(oldest[1]);
+      URL.revokeObjectURL(oldest[1].url);
       clientAudioUrlCache.delete(oldest[0]);
     }
   }
+  clientAudioUrlCache.set(cacheKey, item);
+  return item;
+}
 
-  clientAudioUrlCache.set(cacheKey, url);
-  return url;
+export function formatAudioSize(sizeBytes: number): string {
+  return `${sizeBytes.toLocaleString('fr-FR')} octets`;
+}
+
+/** Only advertise offline speech when an actually local French voice exists. */
+export function startOfflineFrenchSpeech(
+  text: string, onEnd: () => void, onError: () => void
+): SpeechSynthesisUtterance | null {
+  if (typeof window === 'undefined' || !window.speechSynthesis ||
+      typeof SpeechSynthesisUtterance === 'undefined') return null;
+  const voice = window.speechSynthesis.getVoices()
+    .find((v) => v.localService && /^fr(?:-|_|$)/i.test(v.lang));
+  if (!voice) return null;
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.voice = voice;
+  utterance.lang = voice.lang;
+  utterance.onend = onEnd;
+  utterance.onerror = onError;
+  try {
+    window.speechSynthesis.speak(utterance);
+    return utterance;
+  } catch {
+    return null;
+  }
+}
+
+export function stopOfflineFrenchSpeech(utterance: SpeechSynthesisUtterance | null): void {
+  if (!utterance) return;
+  utterance.onend = null;
+  utterance.onerror = null;
+  window.speechSynthesis.cancel();
 }
 
 export type FluxRecognizerStatus = 'idle' | 'connecting' | 'listening' | 'stopping';
@@ -98,6 +137,7 @@ export class FluxSpeechRecognizer {
   private status: FluxRecognizerStatus = 'idle';
   private latestTranscript = '';
   private turnFinalized = false;
+  private generation = 0;
   private callbacks: FluxSpeechRecognizerCallbacks;
 
   constructor(callbacks: FluxSpeechRecognizerCallbacks) {
@@ -114,11 +154,16 @@ export class FluxSpeechRecognizer {
   }
 
   async start(): Promise<void> {
-    if (this.isActive) return;
+    if (this.status !== 'idle') return;
+    const generation = ++this.generation;
 
     this.latestTranscript = '';
     this.turnFinalized = false;
 
+    if (navigator.onLine === false) {
+      this.callbacks.onError?.('La dictée Deepgram nécessite Internet. Vous pouvez continuer à saisir votre texte.');
+      return;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this.callbacks.onError?.(
         'Votre navigateur ne prend pas en charge l’accès au microphone. Les fonctions texte restent disponibles.'
@@ -139,6 +184,7 @@ export class FluxSpeechRecognizer {
         },
       });
     } catch {
+      if (generation !== this.generation) return;
       this.setStatus('idle');
       this.callbacks.onError?.(
         'Accès au microphone refusé ou indisponible. Vous pouvez continuer à saisir votre texte normalement.'
@@ -146,11 +192,15 @@ export class FluxSpeechRecognizer {
       return;
     }
 
+    if (generation !== this.generation) { stream.getTracks().forEach(t => t.stop()); return; }
+    this.stream = stream;
+
     let tokenData: { accessToken: string; wsUrl: string };
     try {
       tokenData = await api.voiceToken();
     } catch (err: unknown) {
-      stream.getTracks().forEach((t) => t.stop());
+      if (generation !== this.generation) return;
+      this.cleanup();
       this.setStatus('idle');
       this.callbacks.onError?.(
         err instanceof Error
@@ -160,15 +210,17 @@ export class FluxSpeechRecognizer {
       return;
     }
 
-    this.stream = stream;
+    if (generation !== this.generation) return;
 
     try {
-      await this.openFluxWebSocket(tokenData.wsUrl, tokenData.accessToken, 'bearer');
+      await this.openFluxWebSocket(tokenData.wsUrl, tokenData.accessToken, 'bearer', generation);
     } catch {
+      if (generation !== this.generation) return;
       // Retry once with 'token' subprotocol in case the Deepgram edge expects it
       try {
-        await this.openFluxWebSocket(tokenData.wsUrl, tokenData.accessToken, 'token');
+        await this.openFluxWebSocket(tokenData.wsUrl, tokenData.accessToken, 'token', generation);
       } catch {
+        if (generation !== this.generation) return;
         this.cleanup();
         this.setStatus('idle');
         this.callbacks.onError?.(
@@ -181,12 +233,14 @@ export class FluxSpeechRecognizer {
   private openFluxWebSocket(
     wsUrl: string,
     accessToken: string,
-    subprotocol: 'bearer' | 'token'
+    subprotocol: 'bearer' | 'token',
+    generation: number
   ): Promise<void> {
     return new Promise((resolve, reject) => {
       let opened = false;
       const ws = new WebSocket(wsUrl, [subprotocol, accessToken]);
       this.ws = ws;
+      const current = () => generation === this.generation && this.ws === ws;
 
       const connectTimeout = window.setTimeout(() => {
         if (!opened) {
@@ -200,14 +254,23 @@ export class FluxSpeechRecognizer {
       }, 10_000);
 
       ws.onopen = () => {
-        opened = true;
         window.clearTimeout(connectTimeout);
-        this.startAudioCapture();
-        this.setStatus('listening');
-        resolve();
+        if (!current()) { try { ws.close(); } catch {} reject(new Error('Session vocale annulée.')); return; }
+        try {
+          this.startAudioCapture();
+          opened = true;
+          this.setStatus('listening');
+          resolve();
+        } catch (err) {
+          this.cleanup();
+          this.setStatus('idle');
+          this.callbacks.onError?.('Capture audio indisponible. Vous pouvez continuer au clavier.');
+          reject(err);
+        }
       };
 
       ws.onmessage = (event) => {
+        if (!current()) return;
         if (typeof event.data !== 'string') return;
         try {
           const msg = JSON.parse(event.data) as {
@@ -257,7 +320,9 @@ export class FluxSpeechRecognizer {
 
       ws.onerror = () => {
         window.clearTimeout(connectTimeout);
+        if (!current()) { reject(new Error('Session vocale annulée.')); return; }
         if (!opened) {
+          try { ws.close(); } catch {}
           reject(new Error('Échec de connexion au flux Deepgram.'));
         } else if (!this.turnFinalized) {
           this.cleanup();
@@ -270,6 +335,7 @@ export class FluxSpeechRecognizer {
 
       ws.onclose = () => {
         window.clearTimeout(connectTimeout);
+        if (!current()) { reject(new Error('Session vocale annulée.')); return; }
         if (!opened) {
           reject(new Error('Connexion WebSocket fermée avant ouverture.'));
           return;
@@ -345,8 +411,9 @@ export class FluxSpeechRecognizer {
         // ignore
       }
       // Give Flux up to 600ms to emit EndOfTurn, otherwise finalize with captured interim text
+      const generation = this.generation;
       window.setTimeout(() => {
-        if (!this.turnFinalized) {
+        if (generation === this.generation && !this.turnFinalized) {
           this.turnFinalized = true;
           const finalFallback = (this.latestTranscript || captured).trim();
           this.cleanup();
@@ -368,6 +435,7 @@ export class FluxSpeechRecognizer {
   }
 
   private cleanup(): void {
+    this.generation++;
     if (this.processorNode) {
       try {
         this.processorNode.disconnect();

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   Search,
   SlidersHorizontal,
@@ -15,6 +15,7 @@ import {
   ZoomOut,
   ChevronLeft,
   ChevronRight,
+  ChevronDown,
   X,
   Mic,
   MicOff,
@@ -31,6 +32,8 @@ import {
 } from '../types/galileo';
 import { api } from '../services/api';
 import { VoiceAudioPlayer } from './VoiceAudioPlayer';
+import { clampReaderPage, physicalPageCount, readablePage, readerProgress } from '../utils/readerPages';
+import { OfflineDocumentButton } from './OfflineDocumentsView';
 import { FluxSpeechRecognizer, FluxRecognizerStatus } from '../services/voiceClient';
 import {
   CitationFormat,
@@ -47,6 +50,123 @@ const WORK_TYPE_TABS = [
   { code: 'ARTICLE', label: 'Articles scientifiques' },
 ];
 
+const FILTER_FIELDS = [
+  {
+    name: 'faculty',
+    label: 'Faculté',
+    options: [
+      ['ALL', 'Toutes les facultés'],
+      ['Faculté des Sciences', 'Faculté des Sciences'],
+      ['Faculté des Sciences Économiques et de Gestion', 'Sciences Économiques & Gestion'],
+      ['Faculté de Médecine et Santé Publique', 'Médecine & Santé Publique'],
+    ],
+  },
+  {
+    name: 'domain',
+    label: 'Domaine scientifique',
+    options: [
+      ['ALL', 'Tous les domaines'],
+      ['Informatique', 'Informatique'],
+      ['Sciences', 'Sciences'],
+      ['Méthodologie', 'Méthodologie'],
+      ['Économie', 'Économie'],
+      ['Santé', 'Santé'],
+    ],
+  },
+  {
+    name: 'year',
+    label: 'Année académique',
+    options: [
+      ['ALL', 'Toutes les années'],
+      ['2025-2026', '2025-2026'],
+      ['2024-2025', '2024-2025'],
+    ],
+  },
+  {
+    name: 'sort',
+    label: 'Trier par',
+    options: [
+      ['relevance', 'Pertinence (par date sans recherche)'],
+      ['recent', 'Plus récents'],
+      ['title', 'Ordre alphabétique (A–Z)'],
+    ],
+  },
+] as const;
+
+type FilterName = (typeof FILTER_FIELDS)[number]['name'];
+type CatalogFilters = Record<FilterName, string>;
+type CatalogCriteria = CatalogFilters & { q: string; workType: string; page: string };
+const CATALOG_PAGE_SIZE = 24;
+
+const DEFAULT_CRITERIA: CatalogCriteria = {
+  q: '',
+  workType: 'ALL',
+  faculty: 'ALL',
+  domain: 'ALL',
+  year: 'ALL',
+  sort: 'relevance',
+  page: '1',
+};
+
+const CATALOG_PARAMETERS = [
+  ['q', 'q'],
+  ['workType', 'type'],
+  ['faculty', 'faculty'],
+  ['domain', 'domain'],
+  ['year', 'year'],
+  ['sort', 'sort'],
+  ['page', 'page'],
+] as const;
+
+function readCatalogCriteria(search: string): CatalogCriteria {
+  const params = new URLSearchParams(search);
+  const criteria = { ...DEFAULT_CRITERIA };
+  for (const [key, param] of CATALOG_PARAMETERS) {
+    criteria[key] = params.get(param)?.trim() || DEFAULT_CRITERIA[key];
+  }
+  if (!/^\d+$/.test(criteria.page) || Number(criteria.page) < 1) criteria.page = '1';
+  return criteria;
+}
+
+function catalogSearchFromCriteria(criteria: CatalogCriteria): string {
+  const params = new URLSearchParams();
+  for (const [key, param] of CATALOG_PARAMETERS) {
+    if (criteria[key] !== DEFAULT_CRITERIA[key]) params.set(param, criteria[key]);
+  }
+  const query = params.toString();
+  return query ? `?${query}` : '';
+}
+
+const focusRing = 'focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F5294]';
+
+function CatalogFilterFields({
+  filters,
+  onChange,
+}: {
+  filters: CatalogFilters;
+  onChange: (name: FilterName, value: string) => void;
+}) {
+  return (
+    <div className="space-y-4">
+      {FILTER_FIELDS.map(({ name, label, options }) => (
+        <label key={name} className="block">
+          <span className="mb-1.5 block text-xs font-semibold text-[#0F2442]">{label}</span>
+          <select
+            value={filters[name]}
+            onChange={(event) => onChange(name, event.target.value)}
+            className={`min-h-11 w-full rounded-lg border border-[#667385] bg-[#F5F7FA] px-3 text-sm ${focusRing}`}
+          >
+            {options.map(([value, text]) => <option key={value} value={value}>{text}</option>)}
+            {!options.some(([value]) => value === filters[name]) && (
+              <option value={filters[name]}>{filters[name]}</option>
+            )}
+          </select>
+        </label>
+      ))}
+    </div>
+  );
+}
+
 interface LibraryViewProps {
   user: UserProfile | null;
   favoriteIds: Set<string>;
@@ -55,7 +175,13 @@ interface LibraryViewProps {
   onOpenReader: (pubId: string, page?: number) => void;
   onAttachToChat: (pub: Publication) => void;
   onNavigate: (view: AppView) => void;
+  catalogSearch: string;
+  onCatalogSearchChange: (search: string) => void;
+  catalogScrollY?: number;
+  onScrollRestored?: () => void;
 }
+
+type LoadedCatalog = { items: Publication[]; total: number; page: number; pages: number; error?: never } | { error: string; items?: never };
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
   user,
@@ -65,45 +191,87 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onOpenReader,
   onAttachToChat,
   onNavigate,
+  catalogSearch,
+  onCatalogSearchChange,
+  catalogScrollY,
+  onScrollRestored,
 }) => {
-  const [publications, setPublications] = useState<Publication[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const [searchQuery, setSearchQuery] = useState('');
-  const [workType, setWorkType] = useState('ALL');
-  const [faculty, setFaculty] = useState('ALL');
-  const [year, setYear] = useState('ALL');
-  const [domain, setDomain] = useState('ALL');
-  const [sort, setSort] = useState('recent');
-  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
+  const criteria = useMemo(() => readCatalogCriteria(catalogSearch), [catalogSearch]);
+  const latestCriteria = useRef(criteria);
+  const [searchQuery, setSearchQuery] = useState(criteria.q);
+  const [draftFilters, setDraftFilters] = useState<CatalogFilters>(criteria);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const [loaded, setLoaded] = useState<{ criteria: CatalogCriteria; attempt: number; result: LoadedCatalog } | null>(null);
+  const filtersDialog = useRef<HTMLDialogElement>(null);
+  const filtersButton = useRef<HTMLButtonElement>(null);
   const [voiceStatus, setVoiceStatus] = useState<FluxRecognizerStatus>('idle');
   const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
   const recognizerRef = useRef<FluxSpeechRecognizer | null>(null);
 
-  const loadCatalog = async (overrideQuery?: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await api.listPublications({
-        q: overrideQuery !== undefined ? overrideQuery : searchQuery,
-        workType,
-        faculty,
-        year,
-        domain,
-        sort,
-      });
-      setPublications(res.items);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Erreur de chargement du catalogue.');
-    } finally {
-      setLoading(false);
-    }
-  };
+  const result = loaded?.criteria === criteria && loaded.attempt === loadAttempt ? loaded.result : null;
+  const publications = result?.items ?? [];
+  const filterCount = FILTER_FIELDS.filter(({ name }) => criteria[name] !== DEFAULT_CRITERIA[name]).length;
+
+  useLayoutEffect(() => {
+    latestCriteria.current = criteria;
+  }, [criteria]);
 
   useEffect(() => {
-    loadCatalog();
-  }, [workType, faculty, year, domain, sort]);
+    setSearchQuery(criteria.q);
+  }, [criteria.q]);
+
+  useEffect(() => {
+    let active = true;
+    api.listPublications({ ...criteria, limit: CATALOG_PAGE_SIZE, page: Number(criteria.page) }).then(
+      ({ items, total, page, pages }) => {
+        if (active) setLoaded({ criteria, attempt: loadAttempt, result: { items, total, page: page ?? 1, pages: pages ?? 1 } });
+      },
+      (error: unknown) => {
+        if (active) {
+          const message = error instanceof Error ? error.message : 'Impossible de charger le catalogue.';
+          setLoaded({ criteria, attempt: loadAttempt, result: { error: message } });
+        }
+      },
+    );
+    return () => { active = false; };
+  }, [criteria, loadAttempt]);
+
+  useLayoutEffect(() => {
+    if (!result?.items || catalogScrollY === undefined) return;
+    window.scrollTo(0, catalogScrollY);
+    onScrollRestored?.();
+  }, [result, catalogScrollY, onScrollRestored]);
+
+  const applyCriteria = (next: CatalogCriteria) => {
+    onCatalogSearchChange(catalogSearchFromCriteria({ ...next, page: '1' }));
+  };
+  const changePage = (page: number) => {
+    onCatalogSearchChange(catalogSearchFromCriteria({ ...criteria, page: String(page) }));
+    window.scrollTo(0, 0);
+  };
+  useEffect(() => {
+    if (result?.items && String(result.page) !== criteria.page) {
+      onCatalogSearchChange(catalogSearchFromCriteria({ ...criteria, page: String(result.page) }));
+    }
+  }, [result, criteria, onCatalogSearchChange]);
+
+  const submitQuery = (query: string) => {
+    const q = query.trim();
+    setSearchQuery(q);
+    applyCriteria({ ...latestCriteria.current, q });
+  };
+
+  const resetFilters = () => {
+    setSearchQuery('');
+    applyCriteria(DEFAULT_CRITERIA);
+    filtersDialog.current?.close();
+  };
+
+  const openFilters = () => {
+    const { faculty, domain, year, sort } = criteria;
+    setDraftFilters({ faculty, domain, year, sort });
+    filtersDialog.current?.showModal();
+  };
 
   useEffect(() => {
     return () => {
@@ -124,10 +292,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       onInterimTranscript: (interim) => {
         setSearchQuery(interim);
       },
-      onEndOfTurn: (finalTranscript) => {
-        setSearchQuery(finalTranscript);
-        loadCatalog(finalTranscript);
-      },
+      onEndOfTurn: submitQuery,
       onError: (msg) => {
         setVoiceNotice(msg);
       },
@@ -136,39 +301,19 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     await recognizer.start();
   };
 
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    loadCatalog();
-  };
-
-  const resetFilters = () => {
-    setSearchQuery('');
-    setWorkType('ALL');
-    setFaculty('ALL');
-    setYear('ALL');
-    setDomain('ALL');
-    setSort('recent');
-  };
-
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 pb-24">
+    <div className="max-w-7xl mx-auto px-4 sm:px-8 pt-5 sm:pt-8 pb-24">
       {/* HEADER */}
-      <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 pb-6 border-b border-[#E0E5ED]">
+      <div className="flex flex-col md:flex-row md:items-end justify-between gap-2 md:gap-4">
         <div>
-          <p className="text-xs uppercase tracking-widest text-[#1F5294] font-semibold">
-            EXPLORER LES CONNAISSANCES
-          </p>
-          <h1 className="text-2xl sm:text-3xl font-bold text-[#0F2442] mt-1">
+          <h1 className="text-2xl sm:text-3xl font-bold text-[#0F2442]">
             Bibliothèque académique & scientifique
           </h1>
-          <p className="text-sm text-[#667385] mt-1">
-            Retrouvez les travaux académiques validés de la communauté GALILEO.
-          </p>
         </div>
         <button
           type="button"
           onClick={() => onNavigate(user ? 'SUBMIT_WORK' : 'LOGIN')}
-          className="px-4 py-2.5 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg inline-flex items-center gap-2 cursor-pointer self-start md:self-auto whitespace-nowrap"
+          className={`min-h-11 text-xs font-semibold text-[#1F5294] hover:underline rounded-sm inline-flex items-center gap-2 cursor-pointer self-start md:self-auto whitespace-nowrap ${focusRing}`}
         >
           <Upload className="w-4 h-4" />
           Soumettre un document PDF
@@ -176,16 +321,25 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       </div>
 
       {/* SEARCH & INTERACTIVE TYPE FILTER TABS */}
-      <div className="mt-6 space-y-4">
-        <form onSubmit={handleSearchSubmit} className="flex items-center gap-2">
-          <div className="relative flex-1">
-            <Search className="w-4 h-4 text-[#667385] absolute left-3.5 top-1/2 -translate-y-1/2" />
+      <div className="mt-3 md:mt-6 space-y-3">
+        <form
+          role="search"
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitQuery(searchQuery);
+          }}
+          className="flex items-center gap-2"
+        >
+          <div className="relative min-w-0 flex-1">
+            <Search aria-hidden="true" className="pointer-events-none w-4 h-4 text-[#5F6D80] absolute left-3.5 top-1/2 -translate-y-1/2" />
+            <label className="sr-only" htmlFor="catalog-search">Rechercher dans le catalogue</label>
             <input
-              type="text"
+              id="catalog-search"
+              type="search"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Rechercher un titre, un auteur, un sujet…"
-              className="w-full pl-10 pr-4 py-2.5 text-sm bg-white border border-[#E0E5ED] rounded-lg focus:outline-none focus:border-[#1F5294]"
+              placeholder="Titre, auteur ou sujet"
+              className={`min-h-11 w-full pl-10 pr-3 text-base bg-white border border-[#667385] rounded-lg placeholder:text-[#5F6D80] ${focusRing}`}
             />
           </div>
           <button
@@ -201,12 +355,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 ? 'Écoute en cours… cliquez pour lancer la recherche'
                 : 'Dictée vocale (français)'
             }
-            className={`px-3 py-2.5 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap min-h-[40px] border transition-colors ${
+            className={`px-3 py-2.5 text-xs font-semibold rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap min-h-11 min-w-11 shrink-0 border transition-colors ${focusRing} ${
               voiceStatus === 'listening'
                 ? 'bg-[#B91C1C] text-white border-[#B91C1C]'
                 : voiceStatus === 'connecting' || voiceStatus === 'stopping'
                   ? 'bg-[#E8F2FA] text-[#1F5294] border-[#1F5294]/30'
-                  : 'bg-white text-[#0F2442] border-[#E0E5ED] hover:bg-[#E8F2FA] hover:text-[#1F5294]'
+                : 'bg-white text-[#0F2442] border-[#667385] hover:bg-[#E8F2FA] hover:text-[#1F5294]'
             }`}
           >
             {voiceStatus === 'connecting' || voiceStatus === 'stopping' ? (
@@ -226,19 +380,25 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </button>
           <button
             type="submit"
-            className="px-4 py-2.5 text-xs font-semibold text-white bg-[#0F2442] hover:bg-[#19385E] rounded-lg cursor-pointer whitespace-nowrap min-h-[40px]"
+            className={`min-h-11 shrink-0 px-3 sm:px-4 text-xs font-semibold text-white bg-[#0F2442] hover:bg-[#19385E] rounded-lg cursor-pointer ${focusRing}`}
           >
             Rechercher
           </button>
-          <button
-            type="button"
-            onClick={() => setMobileFiltersOpen(true)}
-            className="lg:hidden px-3.5 py-2.5 text-xs font-semibold text-[#0F2442] bg-white border border-[#E0E5ED] rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap min-h-[40px]"
-          >
-            <SlidersHorizontal className="w-4 h-4" />
-            Filtres
-          </button>
         </form>
+
+        <div className="lg:hidden">
+          <button
+            ref={filtersButton}
+            type="button"
+            aria-haspopup="dialog"
+            aria-controls="catalog-filters"
+            onClick={openFilters}
+            className={`min-h-11 px-3.5 text-xs font-semibold text-[#0F2442] bg-white border border-[#667385] rounded-lg inline-flex items-center gap-2 cursor-pointer ${focusRing}`}
+          >
+            <SlidersHorizontal aria-hidden="true" className="w-4 h-4" />
+            Filtres et tri{filterCount > 0 && ` (${filterCount})`}
+          </button>
+        </div>
 
         {voiceStatus === 'listening' && (
           <p className="text-xs text-[#1F5294] font-medium flex items-center gap-1.5">
@@ -265,16 +425,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         )}
 
         {/* Interactive segmented filter controls (Buttons allowed per Zero-Pill rules) */}
-        <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        <div role="group" aria-label="Types de documents" className="flex items-center gap-1.5 overflow-x-auto p-1 -mx-1">
           {WORK_TYPE_TABS.map((t) => (
             <button
               key={t.code}
               type="button"
-              onClick={() => setWorkType(t.code)}
-              className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                workType === t.code
+              onClick={() => applyCriteria({ ...criteria, workType: t.code })}
+              aria-pressed={criteria.workType === t.code}
+              className={`min-h-11 px-3.5 text-xs font-medium rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer ${focusRing} ${
+                criteria.workType === t.code
                   ? 'bg-[#0F2442] text-white font-semibold'
-                  : 'bg-white text-[#667385] border border-[#E0E5ED] hover:text-[#0F2442]'
+                  : 'bg-white text-[#5F6D80] border border-[#E0E5ED] hover:text-[#0F2442]'
               }`}
             >
               {t.label}
@@ -284,7 +445,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       </div>
 
       {/* MAIN GRID: DESKTOP FILTER SIDEBAR + PUBLICATIONS LIST */}
-      <div className="mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+      <div className="mt-4 md:mt-8 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Desktop Sidebar Filters */}
         <aside className="hidden lg:block lg:col-span-3 bg-white rounded-xl border border-[#E0E5ED] p-5 space-y-5">
           <div className="flex items-center justify-between border-b border-[#E0E5ED] pb-3">
@@ -292,128 +453,74 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <button
               type="button"
               onClick={resetFilters}
-              className="text-xs text-[#1F5294] hover:underline cursor-pointer"
+              className={`min-h-11 px-1 text-xs text-[#1F5294] hover:underline cursor-pointer rounded-sm ${focusRing}`}
             >
               Réinitialiser
             </button>
           </div>
 
-          <div className="space-y-4">
-            <div>
-              <label className="block text-xs font-semibold text-[#0F2442] mb-1.5">
-                Faculté
-              </label>
-              <select
-                value={faculty}
-                onChange={(e) => setFaculty(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg"
-              >
-                <option value="ALL">Toutes les facultés</option>
-                <option value="Faculté des Sciences">Faculté des Sciences</option>
-                <option value="Faculté des Sciences Économiques et de Gestion">
-                  Sciences Économiques & Gestion
-                </option>
-                <option value="Faculté de Médecine et Santé Publique">
-                  Médecine & Santé Publique
-                </option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#0F2442] mb-1.5">
-                Domaine scientifique
-              </label>
-              <select
-                value={domain}
-                onChange={(e) => setDomain(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg"
-              >
-                <option value="ALL">Tous les domaines</option>
-                <option value="Informatique">Informatique</option>
-                <option value="Sciences">Sciences</option>
-                <option value="Méthodologie">Méthodologie</option>
-                <option value="Économie">Économie</option>
-                <option value="Santé">Santé</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#0F2442] mb-1.5">
-                Année académique
-              </label>
-              <select
-                value={year}
-                onChange={(e) => setYear(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg"
-              >
-                <option value="ALL">Toutes les années</option>
-                <option value="2025-2026">2025-2026</option>
-                <option value="2024-2025">2024-2025</option>
-              </select>
-            </div>
-
-            <div>
-              <label className="block text-xs font-semibold text-[#0F2442] mb-1.5">
-                Trier par
-              </label>
-              <select
-                value={sort}
-                onChange={(e) => setSort(e.target.value)}
-                className="w-full px-3 py-2 text-xs bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg"
-              >
-                <option value="recent">Plus récents</option>
-                <option value="title">Ordre alphabétique (A–Z)</option>
-              </select>
-            </div>
-          </div>
+          <CatalogFilterFields
+            filters={criteria}
+            onChange={(name, value) => applyCriteria({ ...criteria, [name]: value })}
+          />
         </aside>
 
         {/* Publications List */}
         <div className="lg:col-span-9 space-y-4">
           {!user && (
-            <div className="bg-[#E8F2FA] border border-[#1F5294]/25 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[#0F2442]">
-              <span>
-                <strong>Mode Visiteur :</strong> vous avez uniquement accès aux métadonnées des documents (titre, résumé, catégorie). La consultation intégrale des documents est réservée aux membres connectés.
+            <div className="bg-[#E8F2FA] border border-[#1F5294]/25 rounded-xl px-4 py-1 flex items-center gap-3 text-xs text-[#0F2442]">
+              <span className="min-w-0 flex-1">
+                Connectez-vous pour lire les documents en entier.
               </span>
               <button
                 type="button"
                 onClick={() => onNavigate('LOGIN')}
-                className="px-3.5 py-1.5 font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer whitespace-nowrap"
+                className={`min-h-11 font-semibold text-[#1F5294] hover:underline rounded-sm cursor-pointer whitespace-nowrap ${focusRing}`}
               >
                 Se connecter
               </button>
             </div>
           )}
 
-          <div className="flex items-center justify-between text-xs text-[#667385]">
-            <span>
-              Documents disponibles :{' '}
-              <strong className="font-tabular text-[#0F2442]">{publications.length}</strong> travaux publiés
-            </span>
-          </div>
+          <p role="status" className="text-xs text-[#5F6D80]">
+            {result?.items && (
+              <>
+                <strong className="font-tabular text-[#0F2442]">{result.total}</strong>{' '}
+                {result.total === 1 ? 'document' : 'documents'}
+                {criteria.q && <> pour « <span className="break-all">{criteria.q}</span> »</>}
+              </>
+            )}
+          </p>
 
-          {loading ? (
-            <div className="bg-white rounded-xl border border-[#E0E5ED] p-12 text-center text-sm text-[#667385]">
+          {!result ? (
+            <div role="status" className="bg-white rounded-xl border border-[#E0E5ED] p-8 text-center text-sm text-[#5F6D80]">
               Chargement du catalogue académique…
             </div>
-          ) : error ? (
-            <div className="bg-red-50 rounded-xl border border-red-200 p-6 text-sm text-[#B91C1C]">
-              {error}
+          ) : result.error !== undefined ? (
+            <div className="bg-red-50 rounded-xl border border-red-200 p-6 space-y-3 text-sm text-[#B91C1C]">
+              <p role="alert">{result.error}</p>
+              <button
+                type="button"
+                onClick={() => setLoadAttempt((attempt) => attempt + 1)}
+                className={`min-h-11 px-4 font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer ${focusRing}`}
+              >
+                Réessayer
+              </button>
             </div>
           ) : publications.length === 0 ? (
             <div className="bg-white rounded-xl border border-[#E0E5ED] p-12 text-center space-y-3">
               <p className="text-base font-semibold text-[#0F2442]">
                 Aucun travail publié ne correspond à ces critères.
               </p>
-              <p className="text-xs text-[#667385]">
+              <p className="text-xs text-[#5F6D80]">
                 Essayez de modifier vos filtres ou déposez un nouveau document dans la bibliothèque.
               </p>
               <button
                 type="button"
                 onClick={resetFilters}
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#1F5294] rounded-lg cursor-pointer"
+                className={`min-h-11 px-4 text-xs font-semibold text-white bg-[#1F5294] rounded-lg cursor-pointer ${focusRing}`}
               >
-                Réinitialiser les filtres
+                Réinitialiser la recherche et les filtres
               </button>
             </div>
           ) : (
@@ -423,11 +530,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 return (
                   <article
                     key={pub.id}
-                    className="bg-white rounded-xl border border-[#E0E5ED] p-6 flex flex-col justify-between hover:border-[#1F5294] transition-colors"
+                    className="min-w-0 bg-white rounded-xl border border-[#E0E5ED] p-4 sm:p-6 flex flex-col justify-between hover:border-[#1F5294] transition-colors"
                   >
                     <div>
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#667385]">
+                        <div className="flex flex-wrap items-center gap-1.5 text-xs text-[#5F6D80]">
                           <span className="font-semibold text-[#1F5294]">{pub.work_type}</span>
                           <span aria-hidden="true">·</span>
                           <span>{pub.department || pub.faculty || 'Sciences'}</span>
@@ -438,10 +545,10 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           type="button"
                           onClick={() => onToggleFavorite(pub.id)}
                           aria-label={isFav ? 'Retirer des favoris' : 'Ajouter aux favoris'}
-                          className={`p-2 rounded-lg transition-colors cursor-pointer ${
+                          className={`min-h-11 min-w-11 shrink-0 grid place-items-center rounded-lg transition-colors cursor-pointer ${focusRing} ${
                             isFav
                               ? 'text-[#B91C1C] bg-red-50'
-                              : 'text-[#667385] hover:bg-[#F5F7FA]'
+                              : 'text-[#5F6D80] hover:bg-[#F5F7FA]'
                           }`}
                         >
                           <Heart className={`w-4 h-4 ${isFav ? 'fill-current' : ''}`} />
@@ -449,13 +556,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       </div>
 
                       <h3
-                        onClick={() => onSelectPublication(pub.id)}
-                        className="text-lg font-bold text-[#0F2442] mt-2 hover:text-[#1F5294] cursor-pointer leading-snug"
+                        className="text-lg font-bold text-[#0F2442] mt-2 leading-snug"
                       >
-                        {pub.title}
+                        <a
+                          href={`/doc/${encodeURIComponent(pub.id)}`}
+                          onClick={(event) => {
+                            if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+                            event.preventDefault();
+                            onSelectPublication(pub.id);
+                          }}
+                          className={`block py-1 break-words hover:text-[#1F5294] hover:underline ${focusRing}`}
+                        >
+                          {pub.title}
+                        </a>
                       </h3>
 
-                      <div className="text-xs text-[#667385] mt-1.5 flex flex-wrap items-center gap-2">
+                      <div className="text-xs text-[#5F6D80] mt-1.5 flex flex-wrap items-center gap-2">
                         <span>
                           Auteur :{' '}
                           <strong className="text-[#0F2442] font-medium">
@@ -470,7 +586,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         )}
                       </div>
 
-                      <p className="text-xs text-[#667385] mt-3 line-clamp-3 leading-relaxed">
+                      <p className="text-xs text-[#5F6D80] mt-3 line-clamp-3 leading-relaxed">
                         {pub.abstract || 'Résumé non renseigné dans le document original.'}
                       </p>
                     </div>
@@ -479,18 +595,18 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     <div className="pt-4 mt-5 border-t border-[#E0E5ED] flex flex-wrap items-center justify-between gap-2">
                       {user ? (
                         <>
-                          <div className="flex items-center gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
                             <button
                               type="button"
                               onClick={() => onSelectPublication(pub.id)}
-                              className="px-3 py-1.5 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                              className={`min-h-11 px-3 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap ${focusRing}`}
                             >
                               Fiche détail
                             </button>
                             <button
                               type="button"
                               onClick={() => onOpenReader(pub.id, 1)}
-                              className="px-3 py-1.5 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer whitespace-nowrap"
+                              className={`min-h-11 px-3 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors inline-flex items-center gap-1 cursor-pointer whitespace-nowrap ${focusRing}`}
                             >
                               <BookOpen className="w-3.5 h-3.5" />
                               Lire
@@ -500,7 +616,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onAttachToChat(pub)}
-                            className="px-3 py-1.5 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                            className={`min-h-11 px-3 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${focusRing}`}
                           >
                             <MessageSquarePlus className="w-3.5 h-3.5" />
                             Ajouter au chat
@@ -511,14 +627,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                           <button
                             type="button"
                             onClick={() => onSelectPublication(pub.id)}
-                            className="px-3 py-1.5 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            className={`min-h-11 px-3 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap ${focusRing}`}
                           >
                             Voir les métadonnées
                           </button>
                           <button
                             type="button"
-                            onClick={() => onNavigate('LOGIN')}
-                            className="px-3 py-1.5 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                            onClick={() => onOpenReader(pub.id, 1)}
+                            className={`min-h-11 px-3 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap ${focusRing}`}
                           >
                             Se connecter pour consulter
                           </button>
@@ -530,93 +646,66 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               })}
             </div>
           )}
+          {result?.items && result.pages > 1 && (
+            <nav aria-label="Pagination du catalogue" className="flex items-center justify-center gap-3 text-sm">
+              <button type="button" disabled={result.page <= 1} onClick={() => changePage(result.page - 1)}
+                className={`min-h-11 px-3 rounded-lg border bg-white disabled:opacity-40 ${focusRing}`}>Précédent</button>
+              <span>Page {result.page} sur {result.pages}</span>
+              <button type="button" disabled={result.page >= result.pages} onClick={() => changePage(result.page + 1)}
+                className={`min-h-11 px-3 rounded-lg border bg-white disabled:opacity-40 ${focusRing}`}>Suivant</button>
+            </nav>
+          )}
         </div>
       </div>
 
-      {/* MOBILE BOTTOM SHEET FOR FILTERS */}
-      {mobileFiltersOpen && (
-        <div className="fixed inset-0 z-50 bg-[#0F2442]/50 backdrop-blur-xs flex items-end justify-center lg:hidden">
-          <div className="bg-white w-full rounded-t-3xl p-6 space-y-5 max-h-[85vh] overflow-y-auto">
-            <div className="w-10 h-1.5 bg-[#E0E5ED] rounded-full mx-auto" />
-            <div className="flex items-center justify-between border-b border-[#E0E5ED] pb-3">
-              <h2 className="text-base font-bold text-[#0F2442]">Filtrer les documents</h2>
-              <button
-                type="button"
-                onClick={() => setMobileFiltersOpen(false)}
-                className="p-2 text-[#667385]"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-[#0F2442] mb-1">Faculté</label>
-                <select
-                  value={faculty}
-                  onChange={(e) => setFaculty(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg"
-                >
-                  <option value="ALL">Toutes les facultés</option>
-                  <option value="Faculté des Sciences">Faculté des Sciences</option>
-                  <option value="Faculté des Sciences Économiques et de Gestion">
-                    Sciences Économiques & Gestion
-                  </option>
-                  <option value="Faculté de Médecine et Santé Publique">
-                    Médecine & Santé Publique
-                  </option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#0F2442] mb-1">Domaine</label>
-                <select
-                  value={domain}
-                  onChange={(e) => setDomain(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg"
-                >
-                  <option value="ALL">Tous les domaines</option>
-                  <option value="Informatique">Informatique</option>
-                  <option value="Sciences">Sciences</option>
-                  <option value="Méthodologie">Méthodologie</option>
-                  <option value="Économie">Économie</option>
-                  <option value="Santé">Santé</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold text-[#0F2442] mb-1">Année</label>
-                <select
-                  value={year}
-                  onChange={(e) => setYear(e.target.value)}
-                  className="w-full px-3.5 py-2.5 text-sm bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg"
-                >
-                  <option value="ALL">Toutes les années</option>
-                  <option value="2025-2026">2025-2026</option>
-                  <option value="2024-2025">2024-2025</option>
-                </select>
-              </div>
-            </div>
-
-            <div className="pt-3 flex items-center gap-3">
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="flex-1 py-3 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] border border-[#E0E5ED] rounded-xl"
-              >
-                Réinitialiser
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileFiltersOpen(false)}
-                className="flex-1 py-3 text-xs font-semibold text-white bg-[#1F5294] rounded-xl"
-              >
-                Appliquer
-              </button>
-            </div>
+      <dialog
+        id="catalog-filters"
+        ref={filtersDialog}
+        aria-labelledby="catalog-filters-title"
+        onClose={() => filtersButton.current?.focus({ preventScroll: true })}
+        className="fixed inset-x-0 top-auto bottom-0 m-0 max-w-none w-full max-h-[90dvh] overflow-y-auto rounded-t-2xl bg-white p-4 sm:p-6 text-[#0F2442] backdrop:bg-[#0F2442]/50"
+      >
+        <form
+          onSubmit={(event) => {
+            event.preventDefault();
+            applyCriteria({ ...criteria, ...draftFilters });
+            filtersDialog.current?.close();
+          }}
+          className="mx-auto max-w-lg space-y-4"
+        >
+          <div className="flex items-center justify-between gap-2 border-b border-[#E0E5ED] pb-2">
+            <h2 id="catalog-filters-title" className="text-lg font-bold">Filtres et tri</h2>
+            <button
+              autoFocus
+              type="button"
+              onClick={() => filtersDialog.current?.close()}
+              aria-label="Fermer les filtres"
+              className={`min-h-11 min-w-11 grid place-items-center rounded-lg cursor-pointer hover:bg-[#E8F2FA] ${focusRing}`}
+            >
+              <X aria-hidden="true" className="w-5 h-5" />
+            </button>
           </div>
-        </div>
-      )}
+          <CatalogFilterFields
+            filters={draftFilters}
+            onChange={(name, value) => setDraftFilters((draft) => ({ ...draft, [name]: value }))}
+          />
+          <div className="flex items-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={resetFilters}
+              className={`min-h-11 flex-1 px-3 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] border border-[#667385] rounded-lg cursor-pointer ${focusRing}`}
+            >
+              Réinitialiser
+            </button>
+            <button
+              type="submit"
+              className={`min-h-11 flex-1 px-3 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer ${focusRing}`}
+            >
+              Appliquer
+            </button>
+          </div>
+        </form>
+      </dialog>
     </div>
   );
 };
@@ -629,7 +718,6 @@ interface PublicationDetailViewProps {
   onBack: () => void;
   onOpenReader: (pubId: string, page?: number) => void;
   onDiscussWork: (pub: Publication) => void;
-  onNavigateLogin: () => void;
 }
 
 export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
@@ -640,10 +728,10 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
   onBack,
   onOpenReader,
   onDiscussWork,
-  onNavigateLogin,
 }) => {
   const [publication, setPublication] = useState<Publication | null>(null);
   const [pages, setPages] = useState<PublicationPage[]>([]);
+  const [fileSize, setFileSize] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [shareCopied, setShareCopied] = useState(false);
@@ -659,6 +747,7 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
       .then((res) => {
         setPublication(res.publication);
         setPages(res.pages);
+        setFileSize(res.file?.size_bytes ?? null);
       })
       .catch((err: unknown) => {
         setError(err instanceof Error ? err.message : 'Impossible de charger cette fiche.');
@@ -701,7 +790,7 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
 
   if (loading) {
     return (
-      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-12 text-center text-sm text-[#667385]">
+      <div className="max-w-5xl mx-auto px-4 sm:px-8 py-12 text-center text-sm text-[#5F6D80]">
         Chargement de la fiche documentaire…
       </div>
     );
@@ -714,7 +803,7 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
         <button
           type="button"
           onClick={onBack}
-          className="px-4 py-2 text-xs font-semibold bg-[#0F2442] text-white rounded-lg cursor-pointer"
+          className={`min-h-11 px-4 text-xs font-semibold bg-[#0F2442] text-white rounded-lg cursor-pointer ${focusRing}`}
         >
           Retour à la bibliothèque
         </button>
@@ -723,11 +812,11 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
   }
 
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-8 py-8 pb-24 space-y-8">
+    <div className="max-w-6xl mx-auto px-4 sm:px-8 pt-3 sm:pt-6 pb-24 space-y-3 sm:space-y-5">
       <button
         type="button"
         onClick={onBack}
-        className="text-xs font-semibold text-[#667385] hover:text-[#0F2442] inline-flex items-center gap-1.5 cursor-pointer"
+        className={`min-h-11 rounded-sm text-xs font-semibold text-[#1F5294] hover:underline inline-flex items-center gap-1.5 cursor-pointer ${focusRing}`}
       >
         <ArrowLeft className="w-4 h-4" />
         Retour à la bibliothèque
@@ -735,24 +824,37 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         {/* Main Document Metadata & Abstract */}
-        <div className="lg:col-span-8 bg-white rounded-2xl border border-[#E0E5ED] p-6 sm:p-8 space-y-6">
+        <div className="min-w-0 lg:col-span-8 bg-white rounded-2xl border border-[#E0E5ED] p-4 sm:p-8 space-y-6">
           <div className="space-y-2 border-b border-[#E0E5ED] pb-6">
-            <div className="flex flex-wrap items-center gap-2 text-xs text-[#667385]">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-[#5F6D80]">
               <span className="font-semibold text-[#1F5294] uppercase">{publication.work_type}</span>
               <span aria-hidden="true">·</span>
               <span>{publication.faculty || 'Faculté non renseignée'}</span>
               <span aria-hidden="true">·</span>
               <span className="font-tabular">{publication.academic_year || 'Année non renseignée'}</span>
             </div>
-            <h1 className="text-2xl sm:text-3xl font-bold text-[#0F2442]">
+            <h1 className="break-words text-2xl sm:text-3xl font-bold text-[#0F2442]">
               {publication.title}
             </h1>
-            <p className="text-sm text-[#667385]">
+            <p className="text-sm text-[#5F6D80]">
               Auteur : <strong className="text-[#0F2442]">{publication.author_name || 'Non renseigné'}</strong>
               {' · '}
               Promoteur / Directeur :{' '}
               <strong className="text-[#0F2442]">{publication.promoter_name || 'Non renseigné'}</strong>
             </p>
+            <div className="pt-3">
+              <button
+                type="button"
+                onClick={() => onOpenReader(publication.id, 1)}
+                className={`min-h-11 px-5 text-sm font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg inline-flex items-center gap-2 cursor-pointer ${focusRing}`}
+              >
+                <BookOpen aria-hidden="true" className="w-4 h-4" />
+                {user ? 'Lire' : 'Se connecter pour lire'}
+              </button>
+              {!user && (
+                <p className="mt-2 text-xs text-[#5F6D80]">Texte intégral et PDF accessibles avec un compte membre.</p>
+              )}
+            </div>
           </div>
 
           <div className="space-y-3">
@@ -771,151 +873,109 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
             </p>
           </div>
 
-          {/* Preview of Extracted Pages (Authenticated Members Only) OR Visitor Restriction Notice */}
-          {user ? (
-            <div className="space-y-3 pt-4 border-t border-[#E0E5ED]">
-              <h2 className="text-sm font-bold uppercase tracking-wider text-[#0F2442]">
-                Structure & Pages extraites ({pages.length} pages disponibles)
-              </h2>
-              <div className="space-y-2">
+          {user && pages.length > 0 && (
+            <details className="group rounded-xl border border-[#E0E5ED]">
+              <summary className={`flex min-h-11 cursor-pointer list-none items-center justify-between gap-3 rounded-xl bg-[#F5F7FA] px-3 py-2 text-sm font-semibold marker:content-none [&::-webkit-details-marker]:hidden ${focusRing}`}>
+                Pages extraites ({pages.length})
+                <ChevronDown aria-hidden="true" className="w-4 h-4 shrink-0 group-open:rotate-180" />
+              </summary>
+              <ol className="divide-y divide-[#E0E5ED]">
                 {pages.map((pg) => (
-                  <div
-                    key={pg.page_number}
-                    className="p-3.5 rounded-xl bg-[#F5F7FA] border border-[#E0E5ED] flex items-center justify-between gap-4"
-                  >
-                    <div>
-                      <p className="text-xs font-semibold text-[#0F2442]">
+                  <li key={pg.page_number} className="flex items-center justify-between gap-2 px-3 py-2">
+                    <div className="min-w-0">
+                      <p className="break-words text-xs font-semibold text-[#0F2442]">
                         Page <span className="font-tabular">{pg.page_number}</span> —{' '}
                         {pg.section_label || 'Section documentaire'}
                       </p>
-                      <p className="text-xs text-[#667385] line-clamp-1 mt-0.5">
+                      <p className="text-xs text-[#5F6D80] line-clamp-1 mt-0.5">
                         {pg.content}
                       </p>
                     </div>
                     <button
                       type="button"
                       onClick={() => onOpenReader(publication.id, pg.page_number)}
-                      className="px-3 py-1.5 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg shrink-0 cursor-pointer"
+                      className={`min-h-11 px-2 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg shrink-0 cursor-pointer ${focusRing}`}
                     >
                       Ouvrir p. {pg.page_number}
                     </button>
-                  </div>
+                  </li>
                 ))}
-              </div>
-            </div>
-          ) : (
-            <div className="pt-4 border-t border-[#E0E5ED]">
-              <div className="rounded-xl bg-[#F5F7FA] border border-[#E0E5ED] p-5 space-y-3">
-                <p className="text-xs font-bold uppercase tracking-wider text-[#1F5294]">
-                  Accès Visiteur — Métadonnées uniquement
-                </p>
-                <p className="text-sm text-[#0F2442] leading-relaxed">
-                  En tant que visiteur, vous avez uniquement accès aux métadonnées de ce document (le titre, le résumé et la catégorie). Vous n’êtes pas autorisé à consulter le contenu intégral du document sans compte membre.
-                </p>
-                <button
-                  type="button"
-                  onClick={onNavigateLogin}
-                  className="px-4 py-2.5 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer"
-                >
-                  Se connecter pour consulter ce document
-                </button>
-              </div>
-            </div>
+              </ol>
+            </details>
           )}
         </div>
 
         {/* Right Sidebar: Institutional Accession Metadata & Actions (Figma "Informations") */}
-        <aside className="lg:col-span-4 bg-white rounded-2xl border border-[#E0E5ED] p-6 space-y-6">
+        <aside className="min-w-0 lg:col-span-4 bg-white rounded-2xl border border-[#E0E5ED] p-4 sm:p-6 space-y-6">
           <h2 className="text-base font-bold text-[#0F2442] border-b border-[#E0E5ED] pb-3">
             Métadonnées du document
           </h2>
 
           <dl className="space-y-3 text-xs">
             <div className="flex justify-between py-1.5 border-b border-[#F5F7FA]">
-              <dt className="text-[#667385]">Catégorie / Type</dt>
+              <dt className="text-[#5F6D80]">Catégorie / Type</dt>
               <dd className="font-semibold text-[#0F2442] text-right">{publication.work_type}</dd>
             </div>
             <div className="flex justify-between py-1.5 border-b border-[#F5F7FA]">
-              <dt className="text-[#667385]">Domaine</dt>
+              <dt className="text-[#5F6D80]">Domaine</dt>
               <dd className="font-medium text-[#0F2442] text-right">
                 {publication.domain || publication.department || 'Non renseigné'}
               </dd>
             </div>
             <div className="flex justify-between py-1.5 border-b border-[#F5F7FA]">
-              <dt className="text-[#667385]">Faculté / Filière</dt>
+              <dt className="text-[#5F6D80]">Faculté / Filière</dt>
               <dd className="font-medium text-[#0F2442] text-right">
                 {publication.faculty || 'Non renseignée'} / {publication.department || 'Non renseignée'}
               </dd>
             </div>
             <div className="flex justify-between py-1.5 border-b border-[#F5F7FA]">
-              <dt className="text-[#667385]">Année académique</dt>
+              <dt className="text-[#5F6D80]">Année académique</dt>
               <dd className="font-tabular font-semibold text-[#0F2442]">
                 {publication.academic_year || 'Non renseignée'}
               </dd>
             </div>
             <div className="flex justify-between py-1.5 border-b border-[#F5F7FA]">
-              <dt className="text-[#667385]">Auteur</dt>
+              <dt className="text-[#5F6D80]">Auteur</dt>
               <dd className="font-semibold text-[#0F2442]">
                 {publication.author_name || 'Non renseigné'}
               </dd>
             </div>
             <div className="flex justify-between py-1.5">
-              <dt className="text-[#667385]">Promoteur</dt>
+              <dt className="text-[#5F6D80]">Promoteur</dt>
               <dd className="font-medium text-[#0F2442]">
                 {publication.promoter_name || 'Non renseigné'}
               </dd>
             </div>
           </dl>
 
-          {user ? (
+          {user && (
             <div className="space-y-2.5 pt-2">
               <button
                 type="button"
-                onClick={() => onOpenReader(publication.id, 1)}
-                className="w-full py-3 px-4 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                <BookOpen className="w-4 h-4" />
-                Lire dans le lecteur interactif
-              </button>
-
-              <button
-                type="button"
                 onClick={() => onDiscussWork(publication)}
-                className="w-full py-3 px-4 text-xs font-semibold text-white bg-[#0F2442] hover:bg-[#19385E] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                className={`min-h-11 w-full px-4 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer ${focusRing}`}
               >
-                <MessageSquarePlus className="w-4 h-4 text-[#A6DEE3]" />
+                <MessageSquarePlus className="w-4 h-4 text-[#1F5294]" />
                 Discuter de ce travail avec l’IA
               </button>
 
               <a
                 href={api.getPdfFileUrl(publication.id, true)}
                 download
-                className="w-full py-2.5 px-4 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2"
+                className={`min-h-11 w-full px-4 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2 ${focusRing}`}
               >
                 <Download className="w-4 h-4" />
                 Télécharger le PDF
               </a>
+              {publication.status === 'publié' && <OfflineDocumentButton publication={publication} expectedSize={fileSize} />}
 
               <button
                 type="button"
                 onClick={() => onToggleFavorite(publication.id)}
-                className="w-full py-2.5 px-4 text-xs font-semibold text-[#0F2442] bg-white hover:bg-[#F5F7FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+                className={`min-h-11 w-full px-4 text-xs font-semibold text-[#0F2442] bg-white hover:bg-[#F5F7FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer ${focusRing}`}
               >
                 <Heart className={`w-4 h-4 ${isFavorite ? 'text-[#B91C1C] fill-current' : ''}`} />
                 {isFavorite ? 'Retirer des favoris' : 'Ajouter aux favoris'}
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-3 pt-2 border-t border-[#E0E5ED]">
-              <p className="text-xs text-[#667385] leading-relaxed">
-                La consultation du document complet et son téléchargement PDF sont réservés aux membres connectés.
-              </p>
-              <button
-                type="button"
-                onClick={onNavigateLogin}
-                className="w-full py-3 px-4 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
-              >
-                Se connecter pour lire le document
               </button>
             </div>
           )}
@@ -924,7 +984,7 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
             <button
               type="button"
               onClick={handleShare}
-              className="w-full py-2.5 px-4 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer"
+              className={`min-h-11 w-full px-4 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-xl inline-flex items-center justify-center gap-2 cursor-pointer ${focusRing}`}
             >
               {shareCopied ? (
                 <>
@@ -940,7 +1000,7 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
             </button>
 
             <div className="rounded-xl bg-[#F5F7FA] border border-[#E0E5ED] p-3.5 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#0F2442] inline-flex items-center gap-1.5">
                   <Quote className="w-3.5 h-3.5 text-[#1F5294]" />
                   Citer ce document
@@ -960,10 +1020,11 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
                         setCitationFormat(fmt.id);
                         setCitationCopied(false);
                       }}
-                      className={`px-2 py-1 text-[11px] font-semibold rounded-md cursor-pointer transition-colors ${
+                      aria-pressed={citationFormat === fmt.id}
+                      className={`min-h-11 min-w-11 px-2 text-[11px] font-semibold rounded-md cursor-pointer transition-colors ${focusRing} ${
                         citationFormat === fmt.id
                           ? 'bg-[#1F5294] text-white'
-                          : 'text-[#667385] hover:text-[#0F2442]'
+                          : 'text-[#5F6D80] hover:text-[#0F2442]'
                       }`}
                     >
                       {fmt.label}
@@ -985,7 +1046,7 @@ export const PublicationDetailView: React.FC<PublicationDetailViewProps> = ({
               <button
                 type="button"
                 onClick={handleCopyCitation}
-                className="w-full py-2 px-3 text-xs font-semibold text-[#0F2442] bg-white hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                className={`min-h-11 w-full px-3 text-xs font-semibold text-[#0F2442] bg-white hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-lg inline-flex items-center justify-center gap-1.5 cursor-pointer ${focusRing}`}
               >
                 {citationCopied ? (
                   <>
@@ -1016,6 +1077,7 @@ interface PdfReaderViewProps {
   initialPage?: number;
   user: UserProfile | null;
   onBack: () => void;
+  backLabel?: string;
   onPageChange?: (page: number) => void;
   onAskAssistantFromReader: (pub: Publication) => void;
   onNavigateLogin: () => void;
@@ -1026,6 +1088,7 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   initialPage = 1,
   user,
   onBack,
+  backLabel = 'Retour à la fiche',
   onPageChange,
   onAskAssistantFromReader,
   onNavigateLogin,
@@ -1033,82 +1096,93 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
   const [publication, setPublication] = useState<Publication | null>(null);
   const [pages, setPages] = useState<PublicationPage[]>([]);
   const [currentPage, setCurrentPage] = useState(initialPage);
+  const [pageDraft, setPageDraft] = useState(String(initialPage));
   const [zoom, setZoom] = useState(100);
   const [viewMode, setViewMode] = useState<'STRUCTURED' | 'NATIVE_PDF'>('STRUCTURED');
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [retry, setRetry] = useState(0);
   const initialPageRef = useRef(initialPage);
   initialPageRef.current = initialPage;
+  const callbackRef = useRef(onPageChange);
+  callbackRef.current = onPageChange;
+  const totalPages = physicalPageCount(pages, publication?.page_count);
 
   useEffect(() => {
+    let active = true;
+    setPublication(null);
+    setPages([]);
+    setError(null);
     if (!user) {
       setLoading(false);
       return;
     }
     setLoading(true);
-    api
-      .getPublication(publicationId)
+    api.getPublication(publicationId)
       .then((res) => {
+        if (!active) return;
         setPublication(res.publication);
         setPages(res.pages);
+        const count = physicalPageCount(res.pages, res.publication.page_count);
         const requested = initialPageRef.current;
-        const startPage =
-          requested >= 1 && requested <= (res.pages.length || 1) ? requested : 1;
+        const startPage = clampReaderPage(requested, count);
         setCurrentPage(startPage);
-        if (startPage !== requested) {
-          onPageChange?.(startPage);
-        }
+        setViewMode(count === 0 ? 'NATIVE_PDF' : 'STRUCTURED');
+        if (startPage !== requested) callbackRef.current?.(startPage);
         api.recordReadingProgress(publicationId, startPage).catch(() => {});
       })
-      .finally(() => setLoading(false));
-  }, [publicationId, user?.id]);
+      .catch((err: unknown) => {
+        if (active) setError(err instanceof Error ? err.message : 'Impossible de charger le document.');
+      })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [publicationId, user?.id, retry]);
 
   useEffect(() => {
-    if (pages.length === 0) return;
-    const clamped =
-      initialPage >= 1 && initialPage <= pages.length ? initialPage : 1;
-    if (clamped !== currentPage) {
-      setCurrentPage(clamped);
-    }
-  }, [initialPage, pages.length]);
+    if (loading || publication?.id !== publicationId) return;
+    setCurrentPage(clampReaderPage(initialPage, totalPages));
+  }, [initialPage, totalPages, loading, publication?.id, publicationId]);
+
+  useEffect(() => {
+    setPageDraft(String(currentPage));
+  }, [currentPage]);
 
   const handlePageChange = (nextPage: number) => {
-    if (nextPage < 1 || nextPage > pages.length) return;
-    setCurrentPage(nextPage);
-    onPageChange?.(nextPage);
-    if (user) {
-      api.recordReadingProgress(publicationId, nextPage).catch(() => {});
+    if (!Number.isSafeInteger(nextPage) || nextPage < 1 || (totalPages > 0 && nextPage > totalPages)) {
+      setPageDraft(String(currentPage));
+      return;
     }
+    setCurrentPage(nextPage);
+    setPageDraft(String(nextPage));
+    onPageChange?.(nextPage);
+    if (user) api.recordReadingProgress(publicationId, nextPage).catch(() => {});
   };
 
   if (!user) {
     return (
       <div className="max-w-3xl mx-auto px-4 sm:px-8 py-12">
         <div className="bg-white rounded-2xl border border-[#E0E5ED] p-8 text-center space-y-4">
-          <p className="text-xs font-bold uppercase tracking-wider text-[#1F5294]">
-            Accès refusé au rôle Visiteur
-          </p>
-          <h1 className="text-xl font-bold text-[#0F2442]">
-            Consultation du document réservée aux membres connectés
-          </h1>
+          <h1 className="text-xl font-bold text-[#0F2442]">Consultation réservée aux membres</h1>
           <p className="text-sm text-[#667385] max-w-xl mx-auto">
-            Le rôle visiteur permet uniquement de voir les métadonnées des documents (titre, résumé et catégorie). Connectez-vous pour ouvrir et lire ce document.
+            Le rôle visiteur permet uniquement de voir les métadonnées. Connectez-vous pour ouvrir et lire ce document.
           </p>
           <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
-            <button
-              type="button"
-              onClick={onBack}
-              className="px-4 py-2.5 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg cursor-pointer"
-            >
-              Retour aux métadonnées
-            </button>
-            <button
-              type="button"
-              onClick={onNavigateLogin}
-              className="px-4 py-2.5 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer"
-            >
-              Se connecter
-            </button>
+            <button type="button" onClick={onBack} className={`min-h-11 px-4 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] border border-[#E0E5ED] rounded-lg cursor-pointer ${focusRing}`}>Retour aux métadonnées</button>
+            <button type="button" onClick={onNavigateLogin} className={`min-h-11 px-4 text-xs font-semibold text-white bg-[#1F5294] rounded-lg cursor-pointer ${focusRing}`}>Se connecter</button>
           </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (error) {
+    return (
+      <div className="max-w-3xl mx-auto px-4 py-12 text-center space-y-4">
+        <h1 className="text-xl font-bold">Impossible d’ouvrir ce document</h1>
+        <p role="alert" className="text-sm text-[#B91C1C]">{error}</p>
+        <div className="flex flex-wrap gap-2 justify-center">
+          <button type="button" onClick={() => setRetry((n) => n + 1)} className={`min-h-11 px-4 text-sm rounded-lg bg-[#1F5294] text-white ${focusRing}`}>Réessayer</button>
+          <button type="button" onClick={onBack} className={`min-h-11 px-4 text-sm rounded-lg border border-[#E0E5ED] ${focusRing}`}>{backLabel}</button>
         </div>
       </div>
     );
@@ -1116,184 +1190,90 @@ export const PdfReaderView: React.FC<PdfReaderViewProps> = ({
 
   if (loading || !publication) {
     return (
-      <div className="max-w-6xl mx-auto px-4 sm:px-8 py-12 text-center text-sm text-[#667385]">
+      <div role="status" className="max-w-6xl mx-auto px-4 sm:px-8 py-12 text-center text-sm text-[#667385]">
         Ouverture du lecteur documentaire sécurisé…
       </div>
     );
   }
 
-  const activePageObj =
-    pages.find((p) => p.page_number === currentPage) || pages[0] || null;
+  const activePageObj = readablePage(pages, currentPage);
+  const progress = readerProgress(currentPage, totalPages);
+  const toolbarButton = 'min-h-11 min-w-11 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-40 inline-flex items-center justify-center gap-1 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white';
+  const pageLabel = totalPages > 0 ? `Page ${currentPage} sur ${totalPages}` : `Page ${currentPage} · nombre total inconnu`;
 
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 pb-24 space-y-4">
-      {/* Reader Top Bar */}
-      <div className="bg-white rounded-xl border border-[#E0E5ED] p-4 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex items-center gap-3 min-w-0">
-          <button
-            type="button"
-            onClick={onBack}
-            className="p-2 rounded-lg bg-[#F5F7FA] hover:bg-[#E8F2FA] text-[#0F2442] cursor-pointer shrink-0"
-            aria-label="Retour"
-          >
-            <ArrowLeft className="w-4 h-4" />
-          </button>
-          <div className="min-w-0">
-            <h1 className="text-sm sm:text-base font-bold text-[#0F2442] truncate">
-              {publication.title}
-            </h1>
-            <p className="text-xs text-[#667385] truncate">
-              {publication.author_name || 'Auteur non renseigné'} · {publication.work_type} ·{' '}
-              <span className="font-tabular">
-                Page {currentPage} sur {Math.max(1, pages.length)}
-              </span>
-            </p>
-          </div>
-        </div>
+    <div className="max-w-6xl mx-auto px-4 sm:px-8 py-5 pb-24 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <button type="button" onClick={onBack} className={`min-h-11 inline-flex items-center gap-2 text-sm font-semibold text-[#1F5294] ${focusRing}`}>
+          <ArrowLeft className="w-4 h-4" aria-hidden="true" />{backLabel}
+        </button>
+        <button type="button" onClick={() => onAskAssistantFromReader(publication)} className={`min-h-11 px-3.5 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg inline-flex items-center gap-1.5 cursor-pointer ${focusRing}`}>
+          <MessageSquarePlus className="w-4 h-4" aria-hidden="true" />Poser une question sur ce travail
+        </button>
+      </div>
 
-        {/* Reader Controls & Contextual AI Action (Parcours C) */}
+      <div className="bg-white rounded-xl border border-[#E0E5ED] p-4 space-y-3 min-w-0">
+        <h1 className="text-lg sm:text-xl font-bold text-[#0F2442] break-words">{publication.title}</h1>
+        <p className="text-xs text-[#5F6D80]">{publication.author_name || 'Auteur non renseigné'} · {publication.work_type}</p>
+        <div className="flex items-center gap-3 text-xs text-[#5F6D80]">
+          <span className="font-semibold font-tabular shrink-0" aria-live="polite">{pageLabel}</span>
+          {totalPages > 0 && <div role="progressbar" aria-label="Progression de lecture" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress} className="w-full h-2 overflow-hidden rounded-full bg-[#E0E5ED]"><div style={{ width: `${progress}%` }} className="h-full bg-[#1F5294]" /></div>}
+        </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center bg-[#F5F7FA] rounded-lg p-1 border border-[#E0E5ED]">
-            <button
-              type="button"
-              onClick={() => setViewMode('STRUCTURED')}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                viewMode === 'STRUCTURED'
-                  ? 'bg-white text-[#0F2442] shadow-xs font-semibold'
-                  : 'text-[#667385]'
-              }`}
-            >
-              Lecture paginée
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('NATIVE_PDF')}
-              className={`px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${
-                viewMode === 'NATIVE_PDF'
-                  ? 'bg-white text-[#0F2442] shadow-xs font-semibold'
-                  : 'text-[#667385]'
-              }`}
-            >
-              Flux PDF original
-            </button>
+            {([['STRUCTURED', 'Lecture paginée'], ['NATIVE_PDF', 'Flux PDF original']] as const).map(([mode, label]) => (
+              <button type="button" key={mode} onClick={() => setViewMode(mode)} aria-pressed={viewMode === mode}
+                className={`min-h-11 px-2.5 py-1 text-xs font-medium rounded-md cursor-pointer ${focusRing} ${viewMode === mode ? 'bg-white text-[#0F2442] shadow-xs font-semibold' : 'text-[#5F6D80]'}`}>
+                {label}
+              </button>
+            ))}
           </div>
-
-          {publication.abstract && (
-            <VoiceAudioPlayer
-              text={`${publication.title}. ${publication.abstract}`}
-              label="Écouter le résumé"
-              model="aura-2-agathe-fr"
-              compact
-            />
-          )}
-
-          <button
-            type="button"
-            onClick={() => onAskAssistantFromReader(publication)}
-            className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
-          >
-            <MessageSquarePlus className="w-4 h-4" />
-            Poser une question sur ce travail
-          </button>
+          {publication.abstract && <VoiceAudioPlayer text={`${publication.title}. ${publication.abstract}`} label="Écouter le résumé" model="aura-2-agathe-fr" compact />}
         </div>
       </div>
 
-      {viewMode === 'STRUCTURED' ? (
-        <div className="bg-white rounded-2xl border border-[#E0E5ED] overflow-hidden">
-          {/* Pagination & Zoom Toolbar */}
-          <div className="bg-[#0F2442] text-white px-4 py-3 flex flex-wrap items-center justify-between gap-4 text-xs">
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={currentPage <= 1}
-                onClick={() => handlePageChange(currentPage - 1)}
-                className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
-              >
-                <ChevronLeft className="w-4 h-4" />
-                Précédente
-              </button>
-              <span className="font-tabular px-2">
-                Page {currentPage} / {Math.max(1, pages.length)}
-              </span>
-              <button
-                type="button"
-                disabled={currentPage >= pages.length}
-                onClick={() => handlePageChange(currentPage + 1)}
-                className="px-2.5 py-1.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 inline-flex items-center gap-1 cursor-pointer"
-              >
-                Suivante
-                <ChevronRight className="w-4 h-4" />
-              </button>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <VoiceAudioPlayer
-                text={
-                  activePageObj
-                    ? `${activePageObj.section_label ? `${activePageObj.section_label}. ` : ''}${activePageObj.content}`
-                    : publication.abstract || publication.title
-                }
-                label="Écouter cette page"
-                model="aura-2-agathe-fr"
-                darkToolbar
-              />
-
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.max(80, z - 10))}
-                  className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
-                  aria-label="Réduire le zoom"
-                >
-                  <ZoomOut className="w-4 h-4" />
-                </button>
-                <span className="font-tabular w-12 text-center">{zoom}%</span>
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.min(140, z + 10))}
-                  className="p-1.5 rounded bg-white/10 hover:bg-white/20 cursor-pointer"
-                  aria-label="Augmenter le zoom"
-                >
-                  <ZoomIn className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
+      <div className="bg-white rounded-2xl border border-[#E0E5ED] overflow-hidden">
+        <div className="bg-[#0F2442] text-white px-3 py-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 text-xs">
+          <form className="flex items-center gap-2" onSubmit={(event) => { event.preventDefault(); handlePageChange(Number(pageDraft)); }}>
+            <button type="button" disabled={currentPage <= 1} onClick={() => handlePageChange(currentPage - 1)} className={toolbarButton} aria-label="Page précédente"><ChevronLeft className="w-4 h-4" aria-hidden="true" /><span className="hidden sm:inline">Précédente</span></button>
+            <label htmlFor="reader-page" className="sr-only">Aller à la page</label>
+            <input id="reader-page" type="number" min={1} max={totalPages || undefined} step={1} inputMode="numeric" value={pageDraft}
+              onChange={(event) => setPageDraft(event.target.value)} className="min-h-11 w-16 rounded-lg bg-white text-[#0F2442] text-center font-tabular focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white" />
+            <button type="submit" className={toolbarButton}>Aller</button>
+            <button type="button" disabled={totalPages > 0 && currentPage >= totalPages} onClick={() => handlePageChange(currentPage + 1)} className={toolbarButton} aria-label="Page suivante"><span className="hidden sm:inline">Suivante</span><ChevronRight className="w-4 h-4" aria-hidden="true" /></button>
+          </form>
+          <div className="flex items-center flex-wrap gap-2">
+            {viewMode === 'STRUCTURED' && activePageObj && <VoiceAudioPlayer text={`${activePageObj.section_label ? `${activePageObj.section_label}. ` : ''}${activePageObj.content}`} label="Écouter cette page" model="aura-2-agathe-fr" darkToolbar />}
+            <button type="button" disabled={zoom <= 80} onClick={() => setZoom((z) => Math.max(80, z - 10))} className={toolbarButton} aria-label="Réduire le zoom"><ZoomOut className="w-4 h-4" aria-hidden="true" /></button>
+            <button type="button" onClick={() => setZoom(100)} className={toolbarButton} aria-label="Réinitialiser le zoom"><span className="font-tabular">{zoom}%</span></button>
+            <button type="button" disabled={zoom >= 160} onClick={() => setZoom((z) => Math.min(160, z + 10))} className={toolbarButton} aria-label="Augmenter le zoom"><ZoomIn className="w-4 h-4" aria-hidden="true" /></button>
           </div>
-
-          {/* Paper Canvas */}
-          <div className="p-6 sm:p-12 bg-[#F5F7FA] flex justify-center">
-            <div
-              style={{ fontSize: `${zoom}%` }}
-              className="bg-white w-full max-w-3xl rounded-xl border border-[#E0E5ED] shadow-xs p-8 sm:p-12 space-y-6 min-h-[460px]"
-            >
-              <div className="flex items-center justify-between text-xs text-[#667385] border-b border-[#E0E5ED] pb-3">
-                <span>{publication.title}</span>
-                <span className="font-tabular font-semibold text-[#1F5294]">
-                  Page {activePageObj?.page_number || 1}
-                </span>
+        </div>
+        {viewMode === 'STRUCTURED' ? (
+          <div className="p-2.5 sm:p-12 bg-[#F5F7FA] flex justify-center">
+            <article className="bg-white w-full min-w-0 max-w-3xl rounded-lg border border-[#E0E5ED] shadow-xs p-5 sm:p-12 space-y-6 min-h-[460px]">
+              <div className="flex items-start justify-between gap-3 text-xs text-[#667385] border-b border-[#E0E5ED] pb-3">
+                <span className="min-w-0 break-words">{publication.title}</span>
+                <span className="font-tabular font-semibold text-[#1F5294] shrink-0">Page {currentPage}</span>
               </div>
-
-              {activePageObj?.section_label && (
-                <h2 className="text-lg font-bold text-[#0F2442]">
-                  {activePageObj.section_label}
-                </h2>
+              {activePageObj?.section_label && <h2 style={{ fontSize: `${20 * zoom / 100}px` }} className="font-bold text-[#0F2442] break-words">{activePageObj.section_label}</h2>}
+              {activePageObj ? (
+                <div style={{ fontSize: `${16 * zoom / 100}px` }} className="text-[#0F2442] leading-relaxed whitespace-pre-line break-words [overflow-wrap:anywhere]">{activePageObj.content}</div>
+              ) : (
+                <div className="py-6 space-y-3 text-sm text-[#5F6D80]">
+                  <p>Aucun texte exploitable extrait pour cette page. Elle peut être vide ou numérisée.</p>
+                  <button type="button" onClick={() => setViewMode('NATIVE_PDF')} className={`min-h-11 px-3 rounded-lg border border-[#E0E5ED] text-[#1F5294] font-semibold ${focusRing}`}>Voir la page dans le PDF original</button>
+                </div>
               )}
-
-              <div className="space-y-3 text-sm sm:text-base text-[#0F2442] leading-relaxed whitespace-pre-line">
-                {activePageObj?.content || 'Aucun texte extrait pour cette page.'}
-              </div>
-            </div>
+            </article>
           </div>
-        </div>
-      ) : (
-        <div className="bg-white rounded-2xl border border-[#E0E5ED] overflow-hidden h-[680px]">
-          <iframe
-            title={publication.title}
-            src={api.getPdfFileUrl(publication.id, false)}
-            className="w-full h-full border-0"
-          />
-        </div>
-      )}
+        ) : (
+          <div>
+            <p className="bg-[#E8F2FA] px-3 py-2.5 text-xs text-[#0F2442]">Le lecteur PDF du navigateur peut utiliser ses propres commandes. Les sauts via la barre ci-dessus sont enregistrés dans votre progression.</p>
+            <iframe title={publication.title} src={`${api.getPdfFileUrl(publication.id, false)}#page=${currentPage}&zoom=${zoom}`} className="w-full h-[65vh] min-h-80 border-0" />
+          </div>
+        )}
+      </div>
     </div>
   );
 };
@@ -1313,6 +1293,7 @@ export const SubmitWorkView: React.FC<SubmitWorkViewProps> = ({
   const [extracting, setExtracting] = useState(false);
   const [extractionDone, setExtractionDone] = useState(false);
   const [extractionMethod, setExtractionMethod] = useState<string | null>(null);
+  const [probablyScanned, setProbablyScanned] = useState(false);
 
   const [title, setTitle] = useState('');
   const [authorName, setAuthorName] = useState('');
@@ -1349,6 +1330,7 @@ export const SubmitWorkView: React.FC<SubmitWorkViewProps> = ({
   const handleFileSelected = async (file: File | null) => {
     if (!file) return;
     setSelectedFile(file);
+    setProbablyScanned(false);
     setError(null);
     setExtracting(true);
     try {
@@ -1366,6 +1348,7 @@ export const SubmitWorkView: React.FC<SubmitWorkViewProps> = ({
       setExtractionMethod(
         `${preview.pageCount} page(s) analysée(s) · Titre du livre, auteur et résumé proposés automatiquement dès l'upload`
       );
+      setProbablyScanned(preview.probablyScanned);
       setExtractionDone(true);
     } catch (err: unknown) {
       setError(
@@ -1492,6 +1475,7 @@ export const SubmitWorkView: React.FC<SubmitWorkViewProps> = ({
                   Extraction automatique du titre, de l’auteur et génération du résumé proposé en cours…
                 </p>
               )}
+              {probablyScanned && <p role="status" className="text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-200 rounded p-3">PDF probablement scanné : peu de texte détecté. Vérifiez les métadonnées et le PDF visuel ; aucune reconnaissance OCR n’est effectuée.</p>}
               {extractionDone && extractionMethod && (
                 <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-[#15803D] font-medium flex flex-wrap items-center justify-between gap-2">
                   <span>✓ {extractionMethod}.</span>

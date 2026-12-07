@@ -2,6 +2,9 @@ import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 import { prepareTextForFrenchSpeech } from './frenchNumberToWords.js';
+import {
+  VOICE_DAILY_LIMIT, VoicePlan, getVoiceUsage, reserveVoiceCharacters, refundUnsentVoiceCharacters,
+} from './dailyUsage.js';
 
 export type AllowedTtsModel = 'aura-2-agathe-fr' | 'flux-camille-fr';
 
@@ -103,58 +106,60 @@ function saveCachedAudio(cacheHash: string, buffer: Buffer): void {
 /**
  * Splits long text cleanly along sentence boundaries so each Deepgram TTS call stays under 1800 chars.
  */
-function splitIntoTtsChunks(text: string, maxLen = 1800): string[] {
-  if (text.length <= maxLen) return [text];
-
+export function splitIntoTtsChunks(text: string, maxLen = 1800): string[] {
+  // Cut at sentence or word boundaries when possible; an unbroken token is
+  // still bounded. Keep Unicode code points intact.
+  const rest = Array.from(text);
   const chunks: string[] = [];
-  const sentences = text.split(/(?<=[.!?])\s+/);
-  let current = '';
-
-  for (const sentence of sentences) {
-    if (sentence.length > maxLen) {
-      if (current.trim()) {
-        chunks.push(current.trim());
-        current = '';
-      }
-      // Hard-split very long sentence on whitespace
-      const words = sentence.split(/\s+/);
-      let part = '';
-      for (const word of words) {
-        if ((part + ' ' + word).trim().length > maxLen) {
-          if (part.trim()) chunks.push(part.trim());
-          part = word;
-        } else {
-          part = part ? `${part} ${word}` : word;
+  let offset = 0;
+  while (offset < rest.length) {
+    let end = Math.min(rest.length, offset + maxLen);
+    if (end < rest.length) {
+      let sentenceCut = -1;
+      let wordCut = -1;
+      for (let i = end - 1; i > offset; i--) {
+        if (/\s/.test(rest[i])) {
+          if (wordCut < 0) wordCut = i;
+          if (/[.!?]/.test(rest[i - 1])) {
+            sentenceCut = i;
+            break;
+          }
         }
       }
-      if (part.trim()) chunks.push(part.trim());
-      continue;
+      // Avoid pathological tiny chunks when hard splitting a long word.
+      if (sentenceCut > offset + maxLen / 4) end = sentenceCut;
+      else if (wordCut > offset + maxLen / 4) end = wordCut;
     }
-
-    if ((current + ' ' + sentence).trim().length > maxLen) {
-      if (current.trim()) chunks.push(current.trim());
-      current = sentence;
-    } else {
-      current = current ? `${current} ${sentence}` : sentence;
-    }
+    const chunk = rest.slice(offset, end).join('').trim();
+    if (chunk) chunks.push(chunk);
+    offset = end;
   }
-
-  if (current.trim()) chunks.push(current.trim());
-  return chunks.length > 0 ? chunks : [text.slice(0, maxLen)];
+  return chunks;
 }
+
+function voiceError(code: string, statusCode: number, message: string) {
+  return Object.assign(new Error(message), { code, statusCode });
+}
+
+const inFlight = new Map<string, Promise<Buffer>>();
+const activeByUser = new Map<string, number>();
+const MAX_ACTIVE_GLOBAL = 12;
+const MAX_ACTIVE_PER_USER = 2;
 
 async function fetchDeepgramTtsChunk(
   chunkText: string,
   model: AllowedTtsModel,
-  apiKey: string
+  apiKey: string,
+  beforeAttempt: () => void
 ): Promise<Buffer> {
   const isFluxVoice = model.startsWith('flux-');
   const primaryUrl = isFluxVoice
     ? `https://api.deepgram.com/v2/speak?model=${encodeURIComponent(model)}&encoding=mp3`
     : `https://api.deepgram.com/v1/speak?model=${encodeURIComponent(model)}&encoding=mp3`;
 
-  const callEndpoint = async (url: string) =>
-    fetch(url, {
+  const callEndpoint = async (url: string) => {
+    beforeAttempt();
+    return fetch(url, {
       method: 'POST',
       headers: {
         Authorization: `Token ${apiKey}`,
@@ -163,7 +168,9 @@ async function fetchDeepgramTtsChunk(
       },
       body: JSON.stringify({ text: chunkText }),
       signal: AbortSignal.timeout(30_000),
+      redirect: 'error',
     });
+  };
 
   let response = await callEndpoint(primaryUrl);
 
@@ -190,6 +197,8 @@ async function fetchDeepgramTtsChunk(
 export async function synthesizeFrenchSpeech(params: {
   rawText: string;
   model?: unknown;
+  userId: string;
+  planCode: VoicePlan;
 }): Promise<{
   audioBuffer: Buffer;
   cacheStatus: 'HIT' | 'MISS';
@@ -198,52 +207,72 @@ export async function synthesizeFrenchSpeech(params: {
 }> {
   const model = resolveAllowedTtsModel(params.model);
   const normalizedText = prepareTextForFrenchSpeech(params.rawText);
-
   if (!normalizedText) {
-    throw new Error('Le texte à synthétiser est vide après préparation.');
+    throw voiceError('VOICE_EMPTY_TEXT', 400, 'Le texte à synthétiser est vide après préparation.');
   }
 
-  const cacheHash = crypto
-    .createHash('sha256')
-    .update(`${model}:${normalizedText}`)
-    .digest('hex');
-
+  // Account-scoped cache prevents inference about other accounts' audio.
+  const cacheHash = crypto.createHash('sha256')
+    .update(JSON.stringify([params.userId, model, normalizedText])).digest('hex');
   const cached = getCachedAudio(cacheHash);
-  if (cached) {
-    return {
-      audioBuffer: cached,
-      cacheStatus: 'HIT',
-      model,
-      normalizedText,
-    };
-  }
+  if (cached) return { audioBuffer: cached, cacheStatus: 'HIT', model, normalizedText };
+  const pending = inFlight.get(cacheHash);
+  if (pending) return { audioBuffer: await pending, cacheStatus: 'HIT', model, normalizedText };
 
   const apiKey = process.env.DEEPGRAM_API_KEY?.trim();
   if (!apiKey) {
-    const err = new Error(
-      'La synthèse vocale n’est pas encore configurée (variable serveur DEEPGRAM_API_KEY manquante).'
-    );
-    (err as Error & { statusCode?: number; code?: string }).statusCode = 503;
-    (err as Error & { statusCode?: number; code?: string }).code = 'VOICE_NOT_CONFIGURED';
-    throw err;
+    throw voiceError('VOICE_NOT_CONFIGURED', 503,
+      'La synthèse vocale n’est pas encore configurée (variable serveur DEEPGRAM_API_KEY manquante).');
   }
-
-  const chunks = splitIntoTtsChunks(normalizedText, 1800);
-  const buffers: Buffer[] = [];
-  for (const chunk of chunks) {
-    const buf = await fetchDeepgramTtsChunk(chunk, model, apiKey);
-    buffers.push(buf);
+  const active = activeByUser.get(params.userId) || 0;
+  if (active >= MAX_ACTIVE_PER_USER || inFlight.size >= MAX_ACTIVE_GLOBAL) {
+    throw voiceError('VOICE_BUSY', 429, 'Trop de lectures audio simultanées. Réessayez dans quelques instants.');
   }
+  const day = new Date().toISOString().slice(0, 10);
+  const limit = VOICE_DAILY_LIMIT[params.planCode];
+  const quotaError = () => voiceError('VOICE_DAILY_QUOTA_EXCEEDED', 429,
+    `Quota vocal quotidien de ${limit.toLocaleString('fr-FR')} caractères atteint ou insuffisant (${getVoiceUsage(params.userId, day).toLocaleString('fr-FR')} utilisés ou réservés). Réinitialisation à minuit UTC.`);
+  const chunks = splitIntoTtsChunks(normalizedText);
+  const count = chunks.reduce((sum, chunk) => sum + Array.from(chunk).length, 0);
+  if (!reserveVoiceCharacters(params.userId, day, count, limit)) throw quotaError();
 
-  const combined = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
-  saveCachedAudio(cacheHash, combined);
-
-  return {
-    audioBuffer: combined,
-    cacheStatus: 'MISS',
-    model,
-    normalizedText,
-  };
+  activeByUser.set(params.userId, active + 1);
+  // The reservation covers one attempt per chunk. Refund only chunks never
+  // attempted, conservatively counting ambiguous provider failures as consumed.
+  let unsent = count;
+  const generation = (async () => {
+    try {
+      const buffers: Buffer[] = [];
+      for (const chunk of chunks) {
+        let firstAttempt = true;
+        const chars = Array.from(chunk).length;
+        const buffer = await fetchDeepgramTtsChunk(chunk, model, apiKey, () => {
+          if (firstAttempt) {
+            firstAttempt = false;
+            unsent -= chars;
+          } else if (!reserveVoiceCharacters(params.userId, day, chars, limit)) {
+            throw quotaError();
+          }
+        });
+        if (!buffer.length) throw voiceError('VOICE_EMPTY_AUDIO', 502, 'La synthèse vocale a renvoyé un fichier vide.');
+        buffers.push(buffer);
+      }
+      const combined = buffers.length === 1 ? buffers[0] : Buffer.concat(buffers);
+      saveCachedAudio(cacheHash, combined);
+      return combined;
+    } finally {
+      refundUnsentVoiceCharacters(params.userId, day, unsent);
+    }
+  })();
+  inFlight.set(cacheHash, generation);
+  try {
+    return { audioBuffer: await generation, cacheStatus: 'MISS', model, normalizedText };
+  } finally {
+    inFlight.delete(cacheHash);
+    const remaining = (activeByUser.get(params.userId) || 1) - 1;
+    if (remaining > 0) activeByUser.set(params.userId, remaining);
+    else activeByUser.delete(params.userId);
+  }
 }
 
 export async function createDeepgramTemporaryToken(): Promise<{
@@ -271,6 +300,7 @@ export async function createDeepgramTemporaryToken(): Promise<{
     },
     body: JSON.stringify({ ttl_seconds: 60 }),
     signal: AbortSignal.timeout(15_000),
+    redirect: 'error',
   });
 
   if (!response.ok) {

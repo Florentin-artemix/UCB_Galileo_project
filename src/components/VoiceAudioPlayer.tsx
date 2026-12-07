@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Volume2, Play, Pause, Square, Loader2, AlertCircle } from 'lucide-react';
 import { VoiceTtsModel } from '../services/api';
-import { getOrFetchSpeechAudioUrl } from '../services/voiceClient';
+import { getOrFetchSpeechAudioUrl, formatAudioSize, startOfflineFrenchSpeech, stopOfflineFrenchSpeech } from '../services/voiceClient';
 
 interface VoiceAudioPlayerProps {
   text: string;
@@ -33,11 +33,20 @@ export const VoiceAudioPlayer: React.FC<VoiceAudioPlayerProps> = ({
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  const [sizeBytes, setSizeBytes] = useState<number | null>(null);
+  const [localPlaying, setLocalPlaying] = useState(false);
 
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const loadedTextKeyRef = useRef<string>('');
+  const offlineUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const requestVersionRef = useRef(0);
 
   const stopAudio = () => {
+    requestVersionRef.current++;
+    stopOfflineFrenchSpeech(offlineUtteranceRef.current);
+    offlineUtteranceRef.current = null;
+    setLocalPlaying(false);
+    setLoading(false);
     const audio = audioRef.current;
     if (audio) {
       audio.pause();
@@ -54,6 +63,7 @@ export const VoiceAudioPlayer: React.FC<VoiceAudioPlayerProps> = ({
       stopAudio();
       setIsOpen(false);
       setDuration(0);
+      setSizeBytes(null);
       setError(null);
       loadedTextKeyRef.current = '';
     }
@@ -61,6 +71,9 @@ export const VoiceAudioPlayer: React.FC<VoiceAudioPlayerProps> = ({
 
   useEffect(() => {
     return () => {
+      requestVersionRef.current++;
+      stopOfflineFrenchSpeech(offlineUtteranceRef.current);
+      offlineUtteranceRef.current = null;
       if (audioRef.current) {
         audioRef.current.pause();
         audioRef.current.src = '';
@@ -104,9 +117,14 @@ export const VoiceAudioPlayer: React.FC<VoiceAudioPlayerProps> = ({
 
     setError(null);
     const key = `${model}::${cleaned}`;
+    if (localPlaying) {
+      stopAudio();
+      setIsOpen(false);
+      return;
+    }
     const audio = ensureAudioElement();
 
-    if (loadedTextKeyRef.current === key && audio.src) {
+    if (loadedTextKeyRef.current === key && audio.src && sizeBytes !== null) {
       setIsOpen(true);
       if (audio.paused) {
         try {
@@ -120,23 +138,45 @@ export const VoiceAudioPlayer: React.FC<VoiceAudioPlayerProps> = ({
       return;
     }
 
+    loadedTextKeyRef.current = key;
+    if (navigator.onLine === false) {
+      audio.pause();
+      setSizeBytes(null);
+      const finishLocal = () => {
+        offlineUtteranceRef.current = null;
+        setLocalPlaying(false);
+        setIsOpen(false);
+        setIsPlaying(false);
+      };
+      offlineUtteranceRef.current = startOfflineFrenchSpeech(cleaned, finishLocal, () => {
+        finishLocal();
+        setError('La voix locale a échoué. Le texte reste disponible.');
+      });
+      if (!offlineUtteranceRef.current) {
+        setError('Hors ligne : aucune voix française locale disponible sur cet appareil.');
+        return;
+      }
+      setIsOpen(true);
+      setLocalPlaying(true);
+      return;
+    }
+    const version = ++requestVersionRef.current;
+    setSizeBytes(null);
     setLoading(true);
     try {
-      const url = await getOrFetchSpeechAudioUrl(cleaned, model);
+      const { url, sizeBytes: bytes } = await getOrFetchSpeechAudioUrl(cleaned, model);
+      if (requestVersionRef.current !== version) return;
       audio.pause();
       audio.src = url;
       audio.currentTime = 0;
-      loadedTextKeyRef.current = key;
+      setSizeBytes(bytes);
       setIsOpen(true);
       await audio.play();
     } catch (err: unknown) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : 'Impossible de charger la voix pour le moment.'
-      );
+      if (requestVersionRef.current !== version) return;
+      setError(err instanceof Error ? err.message : 'Impossible de charger la voix pour le moment.');
     } finally {
-      setLoading(false);
+      if (requestVersionRef.current === version) setLoading(false);
     }
   };
 
@@ -174,24 +214,24 @@ export const VoiceAudioPlayer: React.FC<VoiceAudioPlayerProps> = ({
           <div
             className={
               darkToolbar
-                ? 'inline-flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/15 text-white text-xs'
-                : 'inline-flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#F5F7FA] border border-[#1F5294]/30 text-xs text-[#0F2442]'
+                ? 'inline-flex flex-wrap items-center gap-2 px-2.5 py-1 rounded-lg bg-white/15 text-white text-xs'
+                : 'inline-flex flex-wrap items-center gap-2.5 px-3 py-1.5 rounded-xl bg-[#F5F7FA] border border-[#1F5294]/30 text-xs text-[#0F2442]'
             }
           >
             <button
               type="button"
               onClick={handleListenOrToggle}
-              aria-label={isPlaying ? 'Mettre en pause' : 'Lire'}
+              aria-label={localPlaying ? 'Arrêter la voix locale' : isPlaying ? 'Mettre en pause' : 'Lire'}
               className={
                 darkToolbar
                   ? 'p-1 rounded bg-white/20 hover:bg-white/30 text-white cursor-pointer'
                   : 'p-1.5 rounded-lg bg-[#1F5294] hover:bg-[#19385E] text-white cursor-pointer'
               }
             >
-              {isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
+              {localPlaying ? <Square className="w-3.5 h-3.5" /> : isPlaying ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
             </button>
 
-            <div className="flex items-center gap-2 min-w-[110px]">
+            {localPlaying ? <span>Voix locale (hors ligne)</span> : <div className="flex flex-wrap items-center gap-2 min-w-[110px]">
               <div
                 className={
                   darkToolbar
@@ -212,7 +252,8 @@ export const VoiceAudioPlayer: React.FC<VoiceAudioPlayerProps> = ({
                 {formatSeconds(currentTime)}
                 {duration > 0 ? ` / ${formatSeconds(duration)}` : ''}
               </span>
-            </div>
+              {sizeBytes !== null && <span className="text-[11px] opacity-85">{formatAudioSize(sizeBytes)}</span>}
+            </div>}
 
             <button
               type="button"

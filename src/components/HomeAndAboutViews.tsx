@@ -13,18 +13,24 @@ import { api, setApiAuthToken } from '../services/api';
 
 interface HomeViewProps {
   publications: Publication[];
+  totalPublications: number;
   user: UserProfile | null;
   onNavigate: (view: AppView) => void;
   onSelectPublication: (pubId: string) => void;
+  onOpenReader: (pubId: string) => void;
   onAskAboutPublication: (pub: Publication) => void;
+  onSearchLibrary: (query: string) => void;
 }
 
 export const HomeView: React.FC<HomeViewProps> = ({
   publications,
+  totalPublications,
   user,
   onNavigate,
   onSelectPublication,
+  onOpenReader,
   onAskAboutPublication,
+  onSearchLibrary,
 }) => {
   const recentWorks = publications.slice(0, 3);
 
@@ -32,25 +38,51 @@ export const HomeView: React.FC<HomeViewProps> = ({
     <div className="space-y-16 pb-16">
       {/* HERO SECTION — Aligned with Figma PDF */}
       <section className="bg-[#0F2442] text-white border-b border-[#19385E]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-8 py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
-          <div className="lg:col-span-7 flex flex-col justify-between space-y-6">
+        <div className="max-w-7xl mx-auto px-4 sm:px-8 py-8 sm:py-12 lg:py-16 grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
+          <div className="min-w-0 lg:col-span-7 flex flex-col justify-between space-y-6">
             <div className="space-y-4">
               <p className="text-xs uppercase tracking-widest text-[#A6DEE3] font-medium">
-                GALILEO · SAVOIR & RECHERCHE UNIVERSITAIRE
+                Bibliothèque universitaire · Bukavu
               </p>
               <h1 className="text-3xl sm:text-5xl font-bold leading-tight text-white max-w-2xl">
                 La connaissance ne doit pas avoir de frontières.
               </h1>
-              <p className="text-base sm:text-lg text-[#D6E0ED] leading-relaxed max-w-xl">
-                Explorez les travaux scientifiques (TFC, mémoires, syllabus et publications), partagez vos recherches et interrogez vos documents avec l’assistant IA natif ancré sur le catalogue vérifié.
+              <p className="text-sm sm:text-lg text-[#D6E0ED] leading-relaxed max-w-xl">
+                Explorez les TFC, mémoires, syllabus et articles scientifiques de la communauté Galileo.
               </p>
             </div>
 
-            <div className="flex flex-wrap items-center gap-3 pt-2">
+            <div className="space-y-3">
+              <form
+                role="search"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const form = event.currentTarget;
+                  const query = new FormData(form).get('q');
+                  onSearchLibrary(typeof query === 'string' ? query : '');
+                }}
+                className="flex items-center gap-2 max-w-xl"
+              >
+                <label htmlFor="home-library-search" className="sr-only">Rechercher dans la bibliothèque</label>
+                <input
+                  id="home-library-search"
+                  name="q"
+                  type="search"
+                  placeholder="Titre, auteur ou sujet"
+                  className="min-h-12 min-w-0 flex-1 rounded-lg bg-white px-3 sm:px-4 text-base text-[#0F2442] placeholder:text-[#667385] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A6DEE3]"
+                />
+                <button
+                  type="submit"
+                  className="min-h-12 shrink-0 cursor-pointer rounded-lg bg-[#A6DEE3] px-3 sm:px-4 text-sm font-semibold text-[#0F2442] hover:bg-white focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white"
+                >
+                  Rechercher
+                </button>
+              </form>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
               <button
                 type="button"
                 onClick={() => onNavigate('LIBRARY')}
-                className="px-5 py-3 text-sm font-semibold bg-[#1F5294] hover:bg-[#245C82] text-white rounded-lg transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                className="min-h-11 text-sm font-semibold text-white hover:underline rounded-sm inline-flex items-center gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A6DEE3]"
               >
                 Explorer la bibliothèque
                 <ArrowRight className="w-4 h-4" />
@@ -58,7 +90,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate('ASSISTANT')}
-                className="px-5 py-3 text-sm font-semibold bg-white/10 hover:bg-white/15 text-white border border-white/20 rounded-lg transition-colors inline-flex items-center gap-2 cursor-pointer whitespace-nowrap"
+                className="min-h-11 text-sm font-medium text-[#D6E0ED] hover:text-white rounded-sm inline-flex items-center gap-2 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A6DEE3]"
               >
                 <MessageSquareText className="w-4 h-4 text-[#A6DEE3]" />
                 Ouvrir l’assistant IA
@@ -66,11 +98,12 @@ export const HomeView: React.FC<HomeViewProps> = ({
               <button
                 type="button"
                 onClick={() => onNavigate(user ? 'SUBMIT_WORK' : 'LOGIN')}
-                className="px-4 py-3 text-sm font-medium text-[#D6E0ED] hover:text-white transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                className="min-h-11 text-sm font-medium text-[#D6E0ED] hover:text-white rounded-sm inline-flex items-center gap-1.5 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#A6DEE3]"
               >
                 <Upload className="w-4 h-4" />
                 Soumettre un PDF
               </button>
+              </div>
             </div>
 
             <div className="pt-4 border-t border-white/10 flex flex-wrap items-center gap-6 text-xs text-[#D6E0ED]">
@@ -214,7 +247,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
             onClick={() => onNavigate('LIBRARY')}
             className="text-sm font-semibold text-[#1F5294] hover:text-[#19385E] inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
           >
-            Voir toute la bibliothèque ({publications.length})
+            Voir toute la bibliothèque ({totalPublications})
             <ArrowRight className="w-4 h-4" />
           </button>
         </div>
@@ -248,11 +281,11 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 </p>
               </div>
 
-              <div className="pt-5 mt-5 border-t border-[#E0E5ED] flex items-center justify-between gap-2">
+              <div className="pt-5 mt-5 border-t border-[#E0E5ED] flex flex-wrap items-center justify-between gap-2">
                 <button
                   type="button"
                   onClick={() => onSelectPublication(pub.id)}
-                  className="px-3.5 py-2 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                  className="min-h-11 px-3.5 py-2 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer"
                 >
                   {user ? 'Consulter la fiche' : 'Voir les métadonnées'}
                 </button>
@@ -260,7 +293,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onAskAboutPublication(pub)}
-                    className="px-3.5 py-2 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
+                    className="min-h-11 px-3.5 py-2 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg transition-colors inline-flex items-center gap-1.5 cursor-pointer"
                   >
                     <MessageSquareText className="w-3.5 h-3.5" />
                     Ajouter au chat
@@ -268,10 +301,10 @@ export const HomeView: React.FC<HomeViewProps> = ({
                 ) : (
                   <button
                     type="button"
-                    onClick={() => onNavigate('LOGIN')}
-                    className="px-3.5 py-2 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+                    onClick={() => onOpenReader(pub.id)}
+                    className="min-h-11 px-3.5 py-2 text-xs font-semibold text-[#1F5294] hover:bg-[#E8F2FA] rounded-lg transition-colors cursor-pointer"
                   >
-                    Connexion requise pour lire
+                    Se connecter pour lire
                   </button>
                 )}
               </div>

@@ -3,6 +3,8 @@ import express from 'express';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { pipeline } from 'node:stream/promises';
+import { parsePdfByteRange } from './src/server/pdfRange.js';
 import multer from 'multer';
 import { createServer as createViteServer } from 'vite';
 import {
@@ -11,8 +13,8 @@ import {
   UPLOADS_DIR,
   hashPassword,
   encryptApiKey,
-  decryptApiKey,
-  maskApiKey,
+  resolveDefaultOpenAIModel,
+  resolveDefaultAITimeoutSeconds,
 } from './src/server/db.js';
 import {
   attachAuthUser,
@@ -28,19 +30,28 @@ import {
   isValidMatricule,
   AuthenticatedRequest,
 } from './src/server/auth.js';
-import { extractMetadataFromPdf, extractPagesFromPdfBuffer } from './src/server/pdfExtractor.js';
+import { getAiMessagesUsedToday, reserveAiMessage } from './src/server/dailyUsage.js';
+import { extractMetadataFromPdf } from './src/server/pdfExtractor.js';
+import { isProbablyScanned, recordPublicationDecision } from './src/server/submissionWorkflow.js';
 import {
   AIProviderFactory,
+  AIProviderError,
+  OFFICIAL_OPENAI_API_BASE_URL,
+  getMaskedKeyDescription,
+  getRecentAIUsageSummary,
+  validateExternalEndpointUrl,
   getActiveAIProviderConfig,
+  resolveAssistantModelConfig,
   runNativeAcademicAssistant,
   getDomainRecommendationsForUser,
 } from './src/server/aiProvider.js';
+import { searchPublishedCatalog } from './src/server/catalogSearch.js';
 import { buildRealPdfBuffer } from './src/server/pdfGenerator.js';
 import {
   initStorageSettingsTable,
   getMaskedStorageSettingsView,
   savePdfToStorage,
-  readPdfFromStorage,
+  openPdfStorage,
   testCloudflareR2Connection,
 } from './src/server/storageProvider.js';
 import {
@@ -104,6 +115,13 @@ async function startServer() {
       r2Bucket: storageInfo.bucketName,
       timestamp: new Date().toISOString(),
     });
+  });
+
+  // Public UI configuration. This keeps demo-only controls out of the normal
+  // visitor journey without exposing any permissions or account data.
+  app.get('/api/v1/config', (_req, res) => {
+    const config = getActiveAIProviderConfig();
+    res.json({ demoMode: process.env.NODE_ENV !== 'production' && process.env.DEMO_MODE === 'true', aiProvider: config.providerCode, aiModel: config.model });
   });
 
   // ============================================================================
@@ -291,12 +309,12 @@ async function startServer() {
     }
 
     const row = db
-      .prepare('SELECT id, password_hash, status FROM users WHERE email = ?')
+      .prepare('SELECT id, password_hash, status, is_demo FROM users WHERE email = ?')
       .get(normalizedEmail) as
-      | { id: string; password_hash: string; status: string }
+      | { id: string; password_hash: string; status: string; is_demo: number }
       | undefined;
 
-    if (!row || row.password_hash !== hashPassword(String(password))) {
+    if (!row || (process.env.NODE_ENV === 'production' && row.is_demo) || row.password_hash !== hashPassword(String(password))) {
       res.status(401).json({
         code: 'INVALID_CREDENTIALS',
         message: 'Identifiants incorrects. Vérifiez votre adresse e-mail et votre mot de passe.',
@@ -319,7 +337,7 @@ async function startServer() {
 
   // Quick Demo Account Switcher — locked behind explicit DEMO_MODE=true
   app.post('/api/v1/auth/demo-switch', (req, res) => {
-    if (process.env.DEMO_MODE !== 'true') {
+    if (process.env.NODE_ENV === 'production' || process.env.DEMO_MODE !== 'true') {
       res.status(404).json({ code: 'NOT_FOUND', message: 'Route introuvable.' });
       return;
     }
@@ -337,7 +355,7 @@ async function startServer() {
       resolvedId = row?.id || null;
     }
     const user = resolvedId ? loadUserById(resolvedId) : null;
-    if (!user) {
+    if (!user?.isDemo) {
       res.status(404).json({ code: 'NOT_FOUND', message: 'Profil de démonstration introuvable.' });
       return;
     }
@@ -390,52 +408,7 @@ async function startServer() {
   // 2. PUBLICATIONS, REAL PDF EXTRACTION & READER
   // ============================================================================
   app.get('/api/v1/publications', (req: AuthenticatedRequest, res) => {
-    const { q, workType, faculty, department, year, domain, sort } = req.query;
-
-    let sql = `
-      SELECT p.*,
-             (SELECT COUNT(*) FROM publication_pages pp WHERE pp.publication_id = p.id) as page_count
-      FROM publications p
-      WHERE p.status = 'publié'
-    `;
-    const params: unknown[] = [];
-
-    if (typeof q === 'string' && q.trim()) {
-      const like = `%${q.trim()}%`;
-      sql += ` AND (p.title LIKE ? OR p.author_name LIKE ? OR p.abstract LIKE ? OR p.department LIKE ? OR p.domain LIKE ?)`;
-      params.push(like, like, like, like, like);
-    }
-    if (typeof workType === 'string' && workType && workType !== 'ALL') {
-      sql += ` AND p.work_type = ?`;
-      params.push(workType);
-    }
-    if (typeof faculty === 'string' && faculty && faculty !== 'ALL') {
-      sql += ` AND p.faculty = ?`;
-      params.push(faculty);
-    }
-    if (typeof department === 'string' && department && department !== 'ALL') {
-      sql += ` AND p.department = ?`;
-      params.push(department);
-    }
-    if (typeof year === 'string' && year && year !== 'ALL') {
-      sql += ` AND p.academic_year = ?`;
-      params.push(year);
-    }
-    if (typeof domain === 'string' && domain && domain !== 'ALL') {
-      sql += ` AND p.domain = ?`;
-      params.push(domain);
-    }
-
-    if (sort === 'title') {
-      sql += ` ORDER BY p.title ASC`;
-    } else if (sort === 'oldest') {
-      sql += ` ORDER BY p.created_at ASC`;
-    } else {
-      sql += ` ORDER BY p.created_at DESC`;
-    }
-
-    const items = db.prepare(sql).all(...params);
-    res.json({ items, total: items.length });
+    res.json(searchPublishedCatalog(db, req.query));
   });
 
   // Download a generated sample academic PDF so users can test uploading a real PDF file
@@ -483,6 +456,9 @@ async function startServer() {
       return;
     }
 
+    const physicalCount = db.prepare('SELECT COALESCE(MAX(page_number),0) AS n FROM publication_pages WHERE publication_id = ?').get(pub.id) as { n: number };
+    pub.page_count = physicalCount.n;
+
     // Security check: non-published works can only be viewed by their submitter, a moderator, or an admin
     if (pub.status !== 'publié') {
       const canViewPending =
@@ -517,7 +493,7 @@ async function startServer() {
   });
 
   // Stream PDF file securely (Reserved to authenticated members — Visitors cannot consult/download the PDF)
-  app.get('/api/v1/publications/:id/file', (req: AuthenticatedRequest, res) => {
+  app.get('/api/v1/publications/:id/file', async (req: AuthenticatedRequest, res) => {
     if (!req.user) {
       res.status(401).json({
         code: 'VISITOR_METADATA_ONLY',
@@ -555,28 +531,62 @@ async function startServer() {
       return;
     }
 
-    readPdfFromStorage(stored.storage_key)
-      .then((pdfBuffer) => {
-        if (!pdfBuffer) {
-          res.status(404).json({ code: 'FILE_MISSING', message: 'Le fichier PDF est absent du stockage Cloudflare R2 et du cache local.' });
+    try {
+      const reader = await openPdfStorage(stored.storage_key);
+      if (!reader) {
+        res.status(404).json({ code: 'FILE_MISSING', message: 'Le fichier PDF est absent du stockage Cloudflare R2 et du cache local.' });
+        return;
+      }
+      try {
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Cache-Control', 'private, no-store');
+        res.setHeader('Referrer-Policy', 'no-referrer');
+        let range;
+        try {
+          // No strong validator is currently emitted: ignore Range with If-Range.
+          range = parsePdfByteRange(req.headers['if-range'] ? undefined : req.headers.range, reader.size);
+        } catch (err) {
+          if (!(err instanceof RangeError)) throw err;
+          res.status(416).setHeader('Content-Range', `bytes */${reader.size}`);
+          res.end();
           return;
         }
-        const download = req.query.download === '1';
+        const length = range ? range.end - range.start + 1 : reader.size;
+        // Open the upstream range before committing headers, so transport failures
+        // return a clean error instead of an apparently successful truncated PDF.
+        const body = req.method === 'HEAD' || length === 0 ? null : await reader.stream(range);
+        res.status(range ? 206 : 200);
         res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Length', String(length));
+        if (range) res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${reader.size}`);
         res.setHeader(
           'Content-Disposition',
-          `${download ? 'attachment' : 'inline'}; filename="${encodeURIComponent(stored.original_filename)}"`
+          `${req.query.download === '1' ? 'attachment' : 'inline'}; filename="${encodeURIComponent(stored.original_filename)}"`
         );
-        res.send(pdfBuffer);
-      })
-      .catch(() => {
+        if (!body) res.end();
+        else await pipeline(body, res);
+      } finally {
+        await reader.close().catch(() => {});
+      }
+    } catch {
+      if (res.headersSent) {
+        res.destroy();
+      } else {
+        for (const header of ['Content-Length', 'Content-Type', 'Content-Disposition', 'Content-Range']) res.removeHeader(header);
         res.status(500).json({ code: 'STORAGE_READ_ERROR', message: 'Erreur lors de la lecture du fichier PDF depuis le stockage.' });
-      });
+      }
+    }
   });
+
+  // Check the file content as well as the browser's untrusted MIME label.
+  function isPdf(file: Express.Multer.File): boolean {
+    return file.buffer.subarray(0, 1024).includes(Buffer.from('%PDF-'));
+  }
 
   // Real PDF metadata extraction preview (never invents missing fields)
   app.post(
     '/api/v1/publications/extract-preview',
+    requireActiveAccount,
     requirePermission('publication.submit'),
     upload.single('file'),
     async (req: AuthenticatedRequest, res) => {
@@ -584,36 +594,45 @@ async function startServer() {
         res.status(400).json({ code: 'FILE_REQUIRED', message: 'Veuillez sélectionner un fichier PDF.' });
         return;
       }
-      if (!req.file.originalname.toLowerCase().endsWith('.pdf') && req.file.mimetype !== 'application/pdf') {
+      if (!isPdf(req.file)) {
         res.status(400).json({ code: 'INVALID_MIME', message: 'Seuls les fichiers au format PDF sont acceptés.' });
         return;
       }
 
-      const extracted = await extractMetadataFromPdf(req.file.buffer, req.file.originalname);
-      res.json({
-        filename: req.file.originalname,
-        sizeBytes: req.file.size,
-        extractedMetadata: {
-          title: extracted.title,
-          workType: extracted.workType,
-          authorName: extracted.authorName,
-          promoterName: extracted.promoterName,
-          faculty: extracted.faculty,
-          department: extracted.department,
-          academicYear: extracted.academicYear,
-          domain: extracted.domain,
-          abstract: extracted.abstract,
-        },
-        summaryProposedByAi: extracted.summaryProposedByAi,
-        pageCount: extracted.pages.length,
-        extractionMethod: extracted.extractionMethod,
-      });
+      try {
+        const extracted = await extractMetadataFromPdf(req.file.buffer, req.file.originalname);
+        if (extracted.pages.length === 0) {
+          res.status(422).json({ code: 'INVALID_PDF', message: 'Le PDF ne peut pas être ouvert. Vérifiez qu’il est valide et non protégé.' }); return;
+        }
+        res.json({
+          filename: req.file.originalname,
+          sizeBytes: req.file.size,
+          extractedMetadata: {
+            title: extracted.title,
+            workType: extracted.workType,
+            authorName: extracted.authorName,
+            promoterName: extracted.promoterName,
+            faculty: extracted.faculty,
+            department: extracted.department,
+            academicYear: extracted.academicYear,
+            domain: extracted.domain,
+            abstract: extracted.abstract,
+          },
+          summaryProposedByAi: extracted.summaryProposedByAi,
+          pageCount: extracted.pages.length,
+          probablyScanned: isProbablyScanned(extracted.pages),
+          extractionMethod: extracted.extractionMethod,
+        });
+      } catch {
+        res.status(500).json({ code: 'EXTRACTION_FAILED', message: 'L’extraction du PDF a échoué.' });
+      }
     }
   );
 
   // Submit a new academic work (creates stored_file + publication in en_attente_validation + extracted pages)
   app.post(
     '/api/v1/publications',
+    requireActiveAccount,
     requirePermission('publication.submit'),
     upload.single('file'),
     async (req: AuthenticatedRequest, res) => {
@@ -622,7 +641,15 @@ async function startServer() {
         return;
       }
 
+      if (!isPdf(req.file)) {
+        res.status(400).json({ code: 'INVALID_MIME', message: 'Seuls les fichiers PDF valides sont acceptés.' });
+        return;
+      }
+      try {
       const extracted = await extractMetadataFromPdf(req.file.buffer, req.file.originalname);
+      if (extracted.pages.length === 0) {
+        res.status(422).json({ code: 'INVALID_PDF', message: 'Le PDF ne peut pas être ouvert. Vérifiez qu’il est valide et non protégé.' }); return;
+      }
       const body = req.body || {};
       const cleanField = (val: unknown, fallback: string | null): string | null => {
         if (typeof val === 'string' && val.trim().length > 0) return val.trim();
@@ -654,10 +681,8 @@ async function startServer() {
       const checksum = crypto.createHash('sha256').update(req.file.buffer).digest('hex');
       const now = new Date().toISOString();
 
-      const pages =
-        extracted.pages.length > 0
-          ? extracted.pages
-          : await extractPagesFromPdfBuffer(req.file.buffer);
+      const pages = extracted.pages;
+      const probablyScanned = isProbablyScanned(extracted.pages);
 
       const tx = db.transaction(() => {
         db.prepare(
@@ -668,8 +693,8 @@ async function startServer() {
         db.prepare(
           `INSERT INTO publications (
             id, title, work_type, author_name, promoter_name, faculty, department, academic_year,
-            domain, abstract, file_id, visibility, status, extraction_status, submitted_by, is_demo, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PUBLIC', 'en_attente_validation', 'extraite', ?, 0, ?, ?)`
+            domain, abstract, file_id, visibility, status, extraction_status, probably_scanned, submitted_by, is_demo, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PUBLIC', 'en_attente_validation', 'extraite', ?, ?, 0, ?, ?)`
         ).run(
           pubId,
           finalTitle,
@@ -682,6 +707,7 @@ async function startServer() {
           finalDomain,
           finalAbstract,
           fileId,
+          Number(probablyScanned),
           req.user!.id,
           now,
           now
@@ -691,20 +717,11 @@ async function startServer() {
           `INSERT INTO publication_pages (id, publication_id, page_number, section_label, content, created_at)
            VALUES (?, ?, ?, ?, ?, ?)`
         );
-        if (pages.length > 0) {
-          for (const pg of pages) {
-            insertPage.run(crypto.randomUUID(), pubId, pg.pageNumber, pg.sectionLabel, pg.content, now);
-          }
-        } else {
-          insertPage.run(
-            crypto.randomUUID(),
-            pubId,
-            1,
-            'Métadonnées déposées',
-            `TITRE : ${finalTitle}\nAUTEUR : ${finalAuthor || 'Non renseigné'}\nRESUME : ${finalAbstract || 'Non renseigné'}`,
-            now
-          );
+        for (const pg of pages) {
+          insertPage.run(crypto.randomUUID(), pubId, pg.pageNumber, pg.sectionLabel, pg.content, now);
         }
+        // Never fabricate a page from catalogue metadata.
+        recordPublicationDecision(pubId, req.user!.id, 'SUBMITTED', null, fileId, now);
 
         db.prepare(
           `INSERT INTO notifications (id, user_id, type, title, body, created_at)
@@ -726,12 +743,92 @@ async function startServer() {
 
       const created = db.prepare('SELECT * FROM publications WHERE id = ?').get(pubId);
       res.status(201).json({ publication: created, pagesExtracted: pages.length });
+      } catch {
+        res.status(500).json({ code: 'SUBMISSION_FAILED', message: 'Le dépôt du PDF a échoué.' });
+      }
     }
   );
 
+  // Same publication ID, immutable prior stored files and decision history.
+  function requireCorrectionOwner(req: AuthenticatedRequest, res: express.Response, next: express.NextFunction) {
+    const pub = db.prepare('SELECT submitted_by, status FROM publications WHERE id = ?').get(req.params.id) as
+      { submitted_by: string | null; status: string } | undefined;
+    if (!pub) { res.status(404).json({ code: 'NOT_FOUND', message: 'Dépôt introuvable.' }); return; }
+    if (pub.submitted_by !== req.user!.id) {
+      res.status(403).json({ code: 'FORBIDDEN', message: 'Seul l’auteur du dépôt peut transmettre une correction.' }); return;
+    }
+    if (pub.status !== 'corrections_demandees') {
+      res.status(409).json({ code: 'INVALID_STATUS', message: 'Ce dépôt n’attend pas de corrections.' }); return;
+    }
+    next();
+  }
+
+  const resubmittingPublications = new Set<string>();
+  app.post('/api/v1/publications/:id/resubmit', requireActiveAccount, requirePermission('publication.submit'),
+    requireCorrectionOwner, upload.single('file'), async (req: AuthenticatedRequest, res) => {
+      if (!req.file || !isPdf(req.file)) {
+        res.status(400).json({ code: 'FILE_REQUIRED', message: 'Sélectionnez un fichier PDF corrigé valide.' }); return;
+      }
+      const id = String(req.params.id);
+      if (resubmittingPublications.has(id)) {
+        res.status(409).json({ code: 'RESUBMISSION_IN_PROGRESS', message: 'Un remplacement est déjà en cours.' }); return;
+      }
+      resubmittingPublications.add(id);
+      try {
+        const extracted = await extractMetadataFromPdf(req.file.buffer, req.file.originalname);
+        if (extracted.pages.length === 0) {
+          res.status(422).json({ code: 'INVALID_PDF', message: 'Le PDF corrigé ne peut pas être ouvert.' }); return;
+        }
+        const pages = extracted.pages;
+        const scanned = isProbablyScanned(extracted.pages);
+        const fileId = `file-${crypto.randomUUID()}`;
+        const storageKey = `${id}_${crypto.randomUUID()}_${req.file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+        await savePdfToStorage(storageKey, req.file.buffer);
+        const now = new Date().toISOString();
+        const updated = db.transaction(() => {
+          // Recheck after async extraction/upload; never overwrite a concurrent moderation decision.
+          const row = db.prepare('SELECT status, submitted_by FROM publications WHERE id = ?').get(id) as
+            { status: string; submitted_by: string } | undefined;
+          if (!row || row.status !== 'corrections_demandees' || row.submitted_by !== req.user!.id) return false;
+          db.prepare(`INSERT INTO stored_files (id, storage_key, original_filename, mime_type, size_bytes, checksum, status, created_at)
+                     VALUES (?, ?, ?, 'application/pdf', ?, ?, 'READY', ?)`)
+            .run(fileId, storageKey, req.file!.originalname, req.file!.size, crypto.createHash('sha256').update(req.file!.buffer).digest('hex'), now);
+          db.prepare(`UPDATE publications SET file_id = ?, status = 'en_attente_validation', extraction_status = 'extraite',
+                       probably_scanned = ?, rejection_reason = NULL, validated_by = NULL, validated_at = NULL, updated_at = ?
+                       WHERE id = ?`).run(fileId, Number(scanned), now, id);
+          db.prepare('DELETE FROM publication_pages WHERE publication_id = ?').run(id);
+          const insert = db.prepare('INSERT INTO publication_pages (id, publication_id, page_number, section_label, content, created_at) VALUES (?, ?, ?, ?, ?, ?)');
+          for (const pg of pages) insert.run(crypto.randomUUID(), id, pg.pageNumber, pg.sectionLabel, pg.content, now);
+          recordPublicationDecision(id, req.user!.id, 'RESUBMITTED', null, fileId, now);
+          db.prepare(`INSERT INTO notifications (id, user_id, type, title, body, created_at)
+                     VALUES (?, ?, 'SUBMISSION', 'Correction transmise', ?, ?)`).run(
+                       crypto.randomUUID(), req.user!.id, 'Votre fichier corrigé attend une nouvelle validation académique.', now);
+          return true;
+        })();
+        if (!updated) { res.status(409).json({ code: 'INVALID_STATUS', message: 'Le statut du dépôt a changé pendant la correction.' }); return; }
+        logAudit(req.user, 'PUBLICATION_RESUBMITTED', 'publications', id, { fileId, pagesExtracted: pages.length });
+        res.json({ publication: db.prepare('SELECT * FROM publications WHERE id = ?').get(id), pagesExtracted: pages.length });
+      } catch {
+        res.status(500).json({ code: 'RESUBMISSION_FAILED', message: 'Le remplacement a échoué. Le dépôt actuel reste inchangé.' });
+      } finally {
+        resubmittingPublications.delete(id);
+      }
+    }
+  );
+
+  app.get('/api/v1/publications/:id/decisions', requireAuth, (req: AuthenticatedRequest, res) => {
+    const pub = db.prepare('SELECT submitted_by, status FROM publications WHERE id = ?').get(req.params.id) as
+      { submitted_by: string | null; status: string } | undefined;
+    if (!pub) { res.status(404).json({ code: 'NOT_FOUND', message: 'Dépôt introuvable.' }); return; }
+    if (pub.submitted_by !== req.user!.id && !req.user!.permissions.includes('publication.validate') && !req.user!.roles.includes('ADMIN')) {
+      res.status(403).json({ code: 'FORBIDDEN', message: 'Historique réservé à l’auteur et à la modération.' }); return;
+    }
+    res.json({ items: db.prepare('SELECT id, action, reason, created_at FROM publication_decisions WHERE publication_id = ? ORDER BY created_at ASC, rowid ASC').all(req.params.id) });
+  });
+
   app.get('/api/v1/me/submissions', requireAuth, (req: AuthenticatedRequest, res) => {
     const items = db
-      .prepare('SELECT * FROM publications WHERE submitted_by = ? ORDER BY created_at DESC')
+      .prepare("SELECT * FROM publications WHERE submitted_by = ? ORDER BY CASE WHEN status = 'corrections_demandees' THEN 0 ELSE 1 END, updated_at DESC")
       .all(req.user!.id);
     res.json({ items });
   });
@@ -791,8 +888,20 @@ async function startServer() {
 
   app.post('/api/v1/me/reading-history', requireAuth, (req: AuthenticatedRequest, res) => {
     const { publicationId, lastPage } = req.body || {};
-    if (!publicationId) {
-      res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Identifiant de publication requis.' });
+    if (typeof publicationId !== 'string' || !publicationId || !Number.isSafeInteger(lastPage) || lastPage < 1) {
+      res.status(400).json({ code: 'VALIDATION_ERROR', message: 'Publication et numéro de page entier positif requis.' });
+      return;
+    }
+    const pub = db.prepare(`SELECT p.status, p.submitted_by,
+      (SELECT MAX(pp.page_number) FROM publication_pages pp WHERE pp.publication_id = p.id) AS max_page
+      FROM publications p WHERE p.id = ?`).get(publicationId) as {status:string; submitted_by:string; max_page:number|null} | undefined;
+    if (!pub || (pub.status !== 'publié' && req.user!.id !== pub.submitted_by &&
+        !req.user!.permissions.includes('publication.validate') && !req.user!.roles.includes('ADMIN'))) {
+      res.status(404).json({ code: 'NOT_FOUND', message: 'Publication inaccessible.' });
+      return;
+    }
+    if (lastPage > Math.max(1, pub.max_page || 0)) {
+      res.status(400).json({ code: 'INVALID_PAGE', message: 'Page hors du document.' });
       return;
     }
     const now = new Date().toISOString();
@@ -802,7 +911,7 @@ async function startServer() {
        ON CONFLICT(user_id, publication_id) DO UPDATE SET
          last_page = excluded.last_page,
          last_read_at = excluded.last_read_at`
-    ).run(crypto.randomUUID(), req.user!.id, String(publicationId), Number(lastPage) || 1, now);
+    ).run(crypto.randomUUID(), req.user!.id, publicationId, lastPage, now);
     res.json({ ok: true });
   });
 
@@ -844,7 +953,7 @@ async function startServer() {
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 6')
       .all(userId);
     const submissions = db
-      .prepare('SELECT * FROM publications WHERE submitted_by = ? ORDER BY created_at DESC LIMIT 5')
+      .prepare("SELECT * FROM publications WHERE submitted_by = ? ORDER BY CASE WHEN status = 'corrections_demandees' THEN 0 ELSE 1 END, updated_at DESC LIMIT 5")
       .all(userId);
     const recentFavorites = db
       .prepare(
@@ -1174,24 +1283,17 @@ async function startServer() {
         return;
       }
 
-      const { content, studyTool } = req.body || {};
+      const { content, studyTool, modelChoice } = req.body || {};
       if (!content || typeof content !== 'string' || !content.trim()) {
         res.status(400).json({ code: 'EMPTY_MESSAGE', message: 'Le message ne peut pas être vide.' });
         return;
       }
 
-      // 1. Enforce Daily AI Message Quota (Standard: 30/day vs Premium: 200/day)
-      if (req.user!.aiMessagesUsedToday >= req.user!.dailyAiMessages) {
-        res.status(403).json({
-          code: 'DAILY_QUOTA_EXCEEDED',
-          message: `Quota quotidien atteint (${req.user!.aiMessagesUsedToday}/${req.user!.dailyAiMessages} messages aujourd’hui pour la formule ${req.user!.planCode}). ${
-            req.user!.planCode === 'STANDARD'
-              ? 'Passez à la formule GALILEO Premium pour bénéficier de 200 messages par jour.'
-              : 'Votre quota sera réinitialisé demain.'
-          }`,
-        });
+      if (content.trim().length > 12000) {
+        res.status(400).json({ code: 'MESSAGE_TOO_LONG', message: 'Limitez votre message à 12 000 caractères.' });
         return;
       }
+
 
       // 2. Enforce Premium-only Study Tools (Comparative Synthesis, Literature Review Plan, Defense Jury Simulator)
       if (
@@ -1207,14 +1309,36 @@ async function startServer() {
         return;
       }
 
+      let providerConfig;
+      try {
+        providerConfig = resolveAssistantModelConfig(modelChoice, req.user!.planCode);
+      } catch (err) {
+        if (!(err instanceof AIProviderError)) throw err;
+        res.status(err.statusCode).json({ code: err.code, message: err.message });
+        return;
+      }
+
       const userMessageText = content.trim();
       const userMsgId = `msg-${crypto.randomUUID().slice(0, 8)}`;
       const now = new Date().toISOString();
 
-      db.prepare(
-        `INSERT INTO messages (id, conversation_id, role, content, status, created_at)
-         VALUES (?, ?, 'user', ?, 'COMPLETED', ?)`
-      ).run(userMsgId, conv.id, userMessageText, now);
+      // Reserve and persist in the same transaction, before any billable async call.
+      // Conversation deletion cannot refund usage, including provider failures.
+      const accepted = db.transaction(() => {
+        if (!reserveAiMessage(req.user!.id, req.user!.dailyAiMessages, now.slice(0, 10))) return false;
+        db.prepare(
+          `INSERT INTO messages (id, conversation_id, role, content, status, created_at)
+           VALUES (?, ?, 'user', ?, 'COMPLETED', ?)`
+        ).run(userMsgId, conv.id, userMessageText, now);
+        return true;
+      })();
+      if (!accepted) {
+        res.status(403).json({
+          code: 'DAILY_QUOTA_EXCEEDED',
+          message: `Quota quotidien atteint (${getAiMessagesUsedToday(req.user!.id)}/${req.user!.dailyAiMessages} messages). Votre quota sera réinitialisé demain.`,
+        });
+        return;
+      }
 
       // Update conversation title if it was still generic
       if (conv.title === 'Nouvelle conversation') {
@@ -1229,6 +1353,7 @@ async function startServer() {
       try {
         const aiResult = await runNativeAcademicAssistant({
           conversationId: conv.id,
+          providerConfig,
           userMessage: userMessageText,
           userProfile: {
             id: req.user!.id,
@@ -1247,13 +1372,13 @@ async function startServer() {
 
         const saveTx = db.transaction(() => {
           db.prepare(
-            `INSERT INTO messages (id, conversation_id, role, content, status, created_at)
-             VALUES (?, ?, 'assistant', ?, 'COMPLETED', ?)`
-          ).run(assistantMsgId, conv.id, aiResult.replyText, replyTime);
+            `INSERT INTO messages (id, conversation_id, role, content, status, created_at, model_used)
+             VALUES (?, ?, 'assistant', ?, 'COMPLETED', ?, ?)`
+          ).run(assistantMsgId, conv.id, aiResult.replyText, replyTime, aiResult.modelUsed);
 
           const insertSource = db.prepare(
-            `INSERT INTO message_sources (id, message_id, publication_id, publication_title, page_number, section_label, excerpt, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+            `INSERT INTO message_sources (id, message_id, publication_id, publication_title, page_number, source_kind, section_label, excerpt, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
           );
           const citedPubIds = new Set<string>();
           for (const src of aiResult.sources) {
@@ -1264,6 +1389,7 @@ async function startServer() {
               src.publicationId,
               src.publicationTitle,
               src.pageNumber,
+              'CITATION',
               src.sectionLabel,
               src.excerpt,
               replyTime
@@ -1278,7 +1404,8 @@ async function startServer() {
                 assistantMsgId,
                 rec.id,
                 rec.title,
-                1,
+                null,
+                'SUGGESTION',
                 `SUGGESTION · ${rec.reason}`,
                 (rec.abstract || '').slice(0, 220),
                 replyTime
@@ -1304,9 +1431,9 @@ async function startServer() {
           err instanceof Error
             ? err.message
             : 'Le service d’assistance IA est temporairement indisponible.';
-        res.status(502).json({
-          code: 'AI_PROVIDER_ERROR',
-          message: errMessage,
+        res.status(err instanceof AIProviderError ? err.statusCode : 502).json({
+          code: err instanceof AIProviderError ? err.code : 'AI_PROVIDER_ERROR',
+          message: err instanceof AIProviderError ? errMessage : 'Le service d’assistance IA est temporairement indisponible.',
           timestamp: new Date().toISOString(),
         });
       }
@@ -1568,6 +1695,7 @@ async function startServer() {
   // Correct or complete extracted metadata before approving
   app.patch(
     '/api/v1/admin/publications/:id',
+    requireActiveAccount,
     requirePermission('publication.validate'),
     (req: AuthenticatedRequest, res) => {
       const {
@@ -1621,100 +1749,43 @@ async function startServer() {
     }
   );
 
-  app.post(
-    '/api/v1/admin/publications/:id/approve',
-    requirePermission('publication.validate'),
-    (req: AuthenticatedRequest, res) => {
+  function decidePublication(action: 'APPROVED' | 'REJECTED' | 'CORRECTIONS_REQUESTED') {
+    return (req: AuthenticatedRequest, res: express.Response) => {
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+      if (action !== 'APPROVED' && (!reason || reason.length > 2000)) {
+        res.status(400).json({ code: 'REASON_REQUIRED', message: 'Un motif explicite (1 à 2 000 caractères) est obligatoire.' }); return;
+      }
       const pub = db.prepare('SELECT * FROM publications WHERE id = ?').get(req.params.id) as
-        | { id: string; title: string; submitted_by: string | null }
-        | undefined;
-      if (!pub) {
-        res.status(404).json({ code: 'NOT_FOUND', message: 'Publication introuvable.' });
-        return;
+        { id: string; title: string; submitted_by: string | null; status: string; file_id: string | null } | undefined;
+      if (!pub) { res.status(404).json({ code: 'NOT_FOUND', message: 'Publication introuvable.' }); return; }
+      // Reject can still withdraw a published document (existing moderation capability).
+      const allowed = pub.status === 'en_attente_validation' || (action === 'REJECTED' && pub.status === 'publié');
+      if (!allowed) {
+        res.status(409).json({ code: 'INVALID_STATUS', message: 'Ce dépôt ne peut pas recevoir cette décision dans son statut actuel.' }); return;
       }
-
       const now = new Date().toISOString();
-      db.prepare(
-        `UPDATE publications
-         SET status = 'publié',
-             extraction_status = 'validée',
-             validated_by = ?,
-             validated_at = ?,
-             rejection_reason = NULL,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(req.user!.id, now, now, pub.id);
+      const status = action === 'APPROVED' ? 'publié' : action === 'REJECTED' ? 'rejeté' : 'corrections_demandees';
+      const notificationTitle = action === 'APPROVED' ? 'Travail validé et publié' : action === 'REJECTED' ? 'Dépôt rejeté' : 'Corrections demandées';
+      const notificationBody = action === 'APPROVED'
+        ? `Votre travail « ${pub.title} » a été validé et est disponible dans la bibliothèque.`
+        : `Votre dépôt « ${pub.title} » : ${reason}`;
+      db.transaction(() => {
+        db.prepare(`UPDATE publications SET status = ?, rejection_reason = ?, validated_by = ?, validated_at = ?,
+                     extraction_status = CASE WHEN ? = 'publié' THEN 'validée' ELSE extraction_status END, updated_at = ?
+                     WHERE id = ?`).run(status, reason || null, req.user!.id, now, status, now, pub.id);
+        recordPublicationDecision(pub.id, req.user!.id, action, reason || null, pub.file_id, now);
+        if (pub.submitted_by) db.prepare(
+          'INSERT INTO notifications (id, user_id, type, title, body, created_at) VALUES (?, ?, ?, ?, ?, ?)'
+        ).run(crypto.randomUUID(), pub.submitted_by, 'PUBLICATION_' + action, notificationTitle, notificationBody, now);
+      })();
+      logAudit(req.user, 'PUBLICATION_' + action, 'publications', pub.id, { title: pub.title, reason: reason || null });
+      res.json({ publication: db.prepare('SELECT * FROM publications WHERE id = ?').get(pub.id) });
+    };
+  }
 
-      if (pub.submitted_by) {
-        db.prepare(
-          `INSERT INTO notifications (id, user_id, type, title, body, created_at)
-           VALUES (?, ?, 'PUBLICATION_APPROVED', 'Travail validé et publié', ?, ?)`
-        ).run(
-          crypto.randomUUID(),
-          pub.submitted_by,
-          `Votre travail « ${pub.title} » a été validé et est désormais disponible dans la bibliothèque et interrogeable par l’assistant IA.`,
-          now
-        );
-      }
-
-      logAudit(req.user, 'PUBLICATION_APPROVED', 'publications', pub.id, { title: pub.title });
-      const updated = db.prepare('SELECT * FROM publications WHERE id = ?').get(pub.id);
-      res.json({ publication: updated });
-    }
-  );
-
-  app.post(
-    '/api/v1/admin/publications/:id/reject',
-    requirePermission('publication.validate'),
-    (req: AuthenticatedRequest, res) => {
-      const { reason } = req.body || {};
-      if (!reason || !String(reason).trim()) {
-        res.status(400).json({
-          code: 'REASON_REQUIRED',
-          message: 'Un motif explicite est obligatoire pour rejeter un travail déposé.',
-        });
-        return;
-      }
-
-      const pub = db.prepare('SELECT * FROM publications WHERE id = ?').get(req.params.id) as
-        | { id: string; title: string; submitted_by: string | null }
-        | undefined;
-      if (!pub) {
-        res.status(404).json({ code: 'NOT_FOUND', message: 'Publication introuvable.' });
-        return;
-      }
-
-      const now = new Date().toISOString();
-      db.prepare(
-        `UPDATE publications
-         SET status = 'rejeté',
-             rejection_reason = ?,
-             validated_by = ?,
-             validated_at = ?,
-             updated_at = ?
-         WHERE id = ?`
-      ).run(String(reason).trim(), req.user!.id, now, now, pub.id);
-
-      if (pub.submitted_by) {
-        db.prepare(
-          `INSERT INTO notifications (id, user_id, type, title, body, created_at)
-           VALUES (?, ?, 'PUBLICATION_REJECTED', 'Dépôt non retenu — Correction demandée', ?, ?)`
-        ).run(
-          crypto.randomUUID(),
-          pub.submitted_by,
-          `Votre dépôt « ${pub.title} » nécessite une correction : ${String(reason).trim()}`,
-          now
-        );
-      }
-
-      logAudit(req.user, 'PUBLICATION_REJECTED', 'publications', pub.id, {
-        title: pub.title,
-        reason: String(reason).trim(),
-      });
-      const updated = db.prepare('SELECT * FROM publications WHERE id = ?').get(pub.id);
-      res.json({ publication: updated });
-    }
-  );
+  app.post('/api/v1/admin/publications/:id/approve', requireActiveAccount, requirePermission('publication.validate'), decidePublication('APPROVED'));
+  app.post('/api/v1/admin/publications/:id/reject', requireActiveAccount, requirePermission('publication.validate'), decidePublication('REJECTED'));
+  app.post('/api/v1/admin/publications/:id/request-corrections', requireActiveAccount, requirePermission('publication.validate'), decidePublication('CORRECTIONS_REQUESTED'));
 
   // Moderation reports queue
   app.get('/api/v1/admin/reports', requirePermission('moderation.queue.read'), (_req, res) => {
@@ -2024,122 +2095,71 @@ async function startServer() {
     res.json({ items });
   });
 
-  // Admin: Dynamic AI Settings (GEMINI FLASH default + OPENAI / ANTHROPIC / CUSTOM)
+  // Admin: AI settings (OpenAI by default; Gemini disabled). Never return secrets.
+  function aiSettingsView() {
+    const config = getActiveAIProviderConfig();
+    const row = db.prepare('SELECT updated_by, updated_at FROM ai_settings WHERE is_active=1 LIMIT 1').get() as
+      {updated_by: string | null; updated_at: string} | undefined;
+    return {provider: config.providerCode, model: config.model, baseUrl: config.baseUrl || '',
+      timeoutSeconds: config.timeoutSeconds, maskedKey: getMaskedKeyDescription(config),
+      updatedBy: row?.updated_by || 'Système', updatedAt: row?.updated_at || new Date().toISOString(),
+      usage: getRecentAIUsageSummary()};
+  }
   app.get('/api/v1/admin/ai-settings', requirePermission('ai_settings.manage'), (_req, res) => {
-    const row = db
-      .prepare('SELECT * FROM ai_settings WHERE is_active = 1 LIMIT 1')
-      .get() as
-      | {
-          id: string;
-          provider_code: string;
-          api_key_encrypted: string;
-          base_url: string | null;
-          model: string;
-          timeout_seconds: number;
-          updated_by: string | null;
-          updated_at: string;
-        }
-      | undefined;
-
-    if (!row) {
-      res.json({
-        provider: 'GEMINI',
-        model: 'gemini-flash-latest',
-        baseUrl: '',
-        timeoutSeconds: 60,
-        maskedKey: 'Clé serveur Gemini intégrée',
-        updatedBy: 'Système',
-        updatedAt: new Date().toISOString(),
-      });
-      return;
-    }
-
-    const plainKey = decryptApiKey(row.api_key_encrypted);
-    res.json({
-      provider: row.provider_code,
-      model: row.model,
-      baseUrl: row.base_url || '',
-      timeoutSeconds: row.timeout_seconds,
-      maskedKey:
-        row.provider_code === 'GEMINI' && !plainKey
-          ? 'Clé serveur Gemini Flash active'
-          : maskApiKey(plainKey),
-      updatedBy: row.updated_by,
-      updatedAt: row.updated_at,
-    });
+    res.json(aiSettingsView());
   });
 
   app.put('/api/v1/admin/ai-settings', requirePermission('ai_settings.manage'), (req: AuthenticatedRequest, res) => {
-    const { provider, model, baseUrl, timeoutSeconds, externalEndpointToken } = req.body || {};
-    const validProviders = ['GEMINI', 'OPENAI', 'ANTHROPIC', 'CUSTOM'];
-    const nextProvider = validProviders.includes(provider) ? provider : 'GEMINI';
-    const nextModel =
-      typeof model === 'string' && model.trim()
-        ? model.trim()
-        : nextProvider === 'GEMINI'
-          ? 'gemini-flash-latest'
-          : 'gpt-4o-mini';
-
-    const current = db.prepare('SELECT * FROM ai_settings WHERE is_active = 1 LIMIT 1').get() as
-      | { id: string; api_key_encrypted: string }
-      | undefined;
-
-    const encryptedKey =
-      typeof externalEndpointToken === 'string' && externalEndpointToken.trim()
-        ? encryptApiKey(externalEndpointToken.trim())
-        : current?.api_key_encrypted || '';
-
+    const {provider, model, baseUrl, timeoutSeconds, externalEndpointToken} = req.body || {};
+    if (!['OPENAI', 'ANTHROPIC', 'CUSTOM'].includes(provider)) {
+      res.status(400).json({code: 'INVALID_PROVIDER', message: 'Fournisseur IA invalide ou désactivé.'}); return;
+    }
+    const nextModel = typeof model === 'string' && model.trim() ? model.trim() :
+      provider === 'OPENAI' ? resolveDefaultOpenAIModel() : provider === 'ANTHROPIC' ? 'claude-3-5-haiku-latest' : '';
+    if (!nextModel || /^gemini/i.test(nextModel) || nextModel.length > 160) {
+      res.status(400).json({code:'INVALID_MODEL', message:'Modèle IA invalide ou désactivé.'}); return;
+    }
+    const timeout = timeoutSeconds === undefined ? resolveDefaultAITimeoutSeconds() : Number(timeoutSeconds);
+    if (!Number.isInteger(timeout) || timeout < 10 || timeout > 180) {
+      res.status(400).json({code:'INVALID_TIMEOUT', message:'Le délai doit être compris entre 10 et 180 secondes.'}); return;
+    }
+    let endpoint = provider === 'OPENAI' ? OFFICIAL_OPENAI_API_BASE_URL : 'https://api.anthropic.com/v1';
+    try {
+      if (provider === 'CUSTOM') endpoint = validateExternalEndpointUrl(typeof baseUrl === 'string' ? baseUrl : '');
+      else if (baseUrl && String(baseUrl).replace(/\/+$/, '') !== endpoint) {
+        throw new AIProviderError({code:'INVALID_ENDPOINT_URL', message:'Utilisez exclusivement l’endpoint officiel du fournisseur.', statusCode:400});
+      }
+    } catch (err) {
+      res.status(400).json({code:'INVALID_ENDPOINT_URL', message: err instanceof AIProviderError ? err.message : 'Endpoint invalide.'}); return;
+    }
+    const current = db.prepare('SELECT id, provider_code, api_key_encrypted FROM ai_settings WHERE is_active=1 LIMIT 1').get() as
+      {id:string; provider_code:string; api_key_encrypted:string} | undefined;
+    const supplied = typeof externalEndpointToken === 'string' ? externalEndpointToken.trim() : '';
+    if (provider !== 'OPENAI' && supplied && supplied === (process.env.OPENAI_API_KEY || '').trim()) {
+      res.status(400).json({code:'INVALID_KEY', message:'Ne réutilisez pas la clé OpenAI pour un autre fournisseur.'}); return;
+    }
+    const encryptedKey = supplied ? encryptApiKey(supplied) :
+      current && current.provider_code === provider ? current.api_key_encrypted : '';
     const now = new Date().toISOString();
     const actorName = `${req.user!.firstName} ${req.user!.lastName}`.trim();
-
-    db.prepare(
-      `UPDATE ai_settings
-       SET provider_code = ?,
-           api_key_encrypted = ?,
-           base_url = ?,
-           model = ?,
-           timeout_seconds = ?,
-           updated_by = ?,
-           updated_at = ?
-       WHERE is_active = 1`
-    ).run(
-      nextProvider,
-      encryptedKey,
-      baseUrl ? String(baseUrl).trim() : null,
-      nextModel,
-      Number(timeoutSeconds) || 60,
-      actorName,
-      now
-    );
-
-    logAudit(req.user, 'AI_SETTINGS_UPDATED', 'ai_settings', 'ai-default', {
-      provider: nextProvider,
-      model: nextModel,
-      baseUrl: baseUrl || null,
-    });
-
-    res.json({
-      provider: nextProvider,
-      model: nextModel,
-      baseUrl: baseUrl || '',
-      timeoutSeconds: Number(timeoutSeconds) || 60,
-      maskedKey:
-        nextProvider === 'GEMINI' && !decryptApiKey(encryptedKey)
-          ? 'Clé serveur Gemini Flash active'
-          : maskApiKey(decryptApiKey(encryptedKey)),
-      updatedBy: actorName,
-      updatedAt: now,
-    });
+    const id = current?.id || 'ai-' + crypto.randomUUID();
+    db.prepare(`INSERT INTO ai_settings(id, provider_code, api_key_encrypted, base_url, model, timeout_seconds, is_active, updated_by, updated_at)
+      VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(id) DO UPDATE SET provider_code=excluded.provider_code,
+      api_key_encrypted=excluded.api_key_encrypted, base_url=excluded.base_url, model=excluded.model,
+      timeout_seconds=excluded.timeout_seconds, updated_by=excluded.updated_by, updated_at=excluded.updated_at`)
+      .run(id, provider, encryptedKey, endpoint, nextModel, timeout, actorName, now);
+    logAudit(req.user, 'AI_SETTINGS_UPDATED', 'ai_settings', id, {provider, model:nextModel, baseUrl:endpoint});
+    res.json(aiSettingsView());
   });
 
   app.post('/api/v1/admin/ai-settings/test', requirePermission('ai_settings.manage'), async (_req, res) => {
-    const { provider, config } = AIProviderFactory.create();
-    const result = await provider.testConnection();
-    res.json({
-      ...result,
-      provider: config.providerCode,
-      model: config.model,
-    });
+    try {
+      const {provider, config} = AIProviderFactory.create();
+      const result = await provider.testConnection();
+      res.json({...result, provider:config.providerCode, model:config.model});
+    } catch (err) {
+      res.status(err instanceof AIProviderError ? err.statusCode : 502).json({ok:false, message:err instanceof AIProviderError ? err.message : 'Test de connexion impossible.'});
+    }
   });
 
   // Admin: Cloudflare R2 Storage Settings & Connection Test
@@ -2206,17 +2226,8 @@ async function startServer() {
   // ============================================================================
   // 6. DEEPGRAM VOICE SERVICES (TTS WITH FRENCH NUMBER NORMALIZATION & FLUX TOKEN)
   // ============================================================================
-  app.post('/api/v1/voice/speak', async (req: AuthenticatedRequest, res) => {
-    if (req.user && req.user.status !== 'ACTIVE') {
-      res.status(403).json({
-        code: 'ACCOUNT_PENDING',
-        message:
-          'Votre compte est en attente de validation par un administrateur. Les fonctions vocales seront disponibles après activation.',
-      });
-      return;
-    }
-
-    const clientKey = req.user?.id || req.ip || 'anonymous';
+  app.post('/api/v1/voice/speak', requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    const clientKey = req.user!.id;
     if (!checkVoiceRateLimit(`speak:${clientKey}`)) {
       res.status(429).json({
         code: 'VOICE_RATE_LIMITED',
@@ -2243,12 +2254,13 @@ async function startServer() {
     }
 
     try {
-      const result = await synthesizeFrenchSpeech({ rawText: text, model });
+      const result = await synthesizeFrenchSpeech({ rawText: text, model, userId: req.user!.id, planCode: req.user!.planCode });
       res.setHeader('Content-Type', 'audio/mpeg');
       res.setHeader('Content-Length', String(result.audioBuffer.length));
-      res.setHeader('Cache-Control', 'private, max-age=86400');
+      res.setHeader('Cache-Control', 'private, no-store');
       res.setHeader('X-Voice-Cache', result.cacheStatus);
       res.setHeader('X-Voice-Model', result.model);
+      res.setHeader('X-Voice-Bytes', String(result.audioBuffer.length));
       res.send(result.audioBuffer);
     } catch (err: unknown) {
       const typedErr = err as Error & { statusCode?: number; code?: string };
@@ -2261,17 +2273,8 @@ async function startServer() {
     }
   });
 
-  app.post('/api/v1/voice/token', async (req: AuthenticatedRequest, res) => {
-    if (req.user && req.user.status !== 'ACTIVE') {
-      res.status(403).json({
-        code: 'ACCOUNT_PENDING',
-        message:
-          'Votre compte est en attente de validation par un administrateur. Les fonctions vocales seront disponibles après activation.',
-      });
-      return;
-    }
-
-    const clientKey = req.user?.id || req.ip || 'anonymous';
+  app.post('/api/v1/voice/token', requireActiveAccount, async (req: AuthenticatedRequest, res) => {
+    const clientKey = req.user!.id;
     if (!checkVoiceRateLimit(`token:${clientKey}`)) {
       res.status(429).json({
         code: 'VOICE_RATE_LIMITED',

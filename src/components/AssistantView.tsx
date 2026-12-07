@@ -30,7 +30,11 @@ import {
 } from 'lucide-react';
 import {
   AppView,
+  AssistantModelChoice,
+  PREMIUM_ASSISTANT_MODELS,
+  assistantModelLabel,
   Conversation,
+  MessageSource,
   Publication,
   SuggestedPublication,
   UserProfile,
@@ -40,7 +44,7 @@ import { AcademicMarkdown } from './AcademicMarkdown';
 import {
   FluxSpeechRecognizer,
   FluxRecognizerStatus,
-  getOrFetchSpeechAudioUrl,
+  getOrFetchSpeechAudioUrl, formatAudioSize, startOfflineFrenchSpeech, stopOfflineFrenchSpeech,
 } from '../services/voiceClient';
 
 interface AssistantViewProps {
@@ -51,6 +55,12 @@ interface AssistantViewProps {
   onNavigate: (view: AppView) => void;
   onOpenReaderAtPage: (publicationId: string, pageNumber: number) => void;
   onOpenPublicationDetail: (publicationId: string) => void;
+}
+
+type SourceWithKind = MessageSource & { source_kind?: 'CITATION' | 'SUGGESTION' };
+function isSuggestion(source: SourceWithKind): boolean {
+  return source.source_kind === 'SUGGESTION' ||
+    (source.source_kind === undefined && (source.section_label || '').startsWith('SUGGESTION ·'));
 }
 
 const SUGGESTED_PROMPTS_PLATFORM = [
@@ -76,6 +86,21 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
   onOpenReaderAtPage,
   onOpenPublicationDetail,
 }) => {
+  const [defaultModel, setDefaultModel] = useState('');
+  const [aiProvider, setAiProvider] = useState('');
+  const [modelChoice, setModelChoice] = useState<AssistantModelChoice>('DEFAULT');
+  const canChooseModel = user?.planCode === 'PREMIUM' && aiProvider === 'OPENAI';
+  const selectedModel = canChooseModel ? modelChoice : 'DEFAULT';
+  useEffect(() => {
+    setModelChoice('DEFAULT');
+    setAiProvider('');
+    setDefaultModel('');
+    let active = true;
+    api.getPublicConfig().then(config => {
+      if (active) { setDefaultModel(config.aiModel || ''); setAiProvider(config.aiProvider); }
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [user?.id, user?.planCode]);
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null);
   const [loadingList, setLoadingList] = useState(false);
@@ -114,11 +139,15 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
   const [voiceMuted, setVoiceMuted] = useState(false);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [loadingSpeechMsgId, setLoadingSpeechMsgId] = useState<string | null>(null);
+  const [replyAudioSize, setReplyAudioSize] = useState<{ messageId: string; bytes: number } | null>(null);
+  const [replyVoiceLocal, setReplyVoiceLocal] = useState(false);
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const recognizerRef = useRef<FluxSpeechRecognizer | null>(null);
   const replyAudioRef = useRef<HTMLAudioElement | null>(null);
+  const replyOfflineUtteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const replySpeechVersionRef = useRef(0);
   const voiceMutedRef = useRef(false);
 
   useEffect(() => {
@@ -126,6 +155,10 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
   }, [voiceMuted]);
 
   const stopAssistantVoice = () => {
+    replySpeechVersionRef.current++;
+    stopOfflineFrenchSpeech(replyOfflineUtteranceRef.current);
+    replyOfflineUtteranceRef.current = null;
+    setReplyVoiceLocal(false);
     if (replyAudioRef.current) {
       replyAudioRef.current.pause();
       replyAudioRef.current.currentTime = 0;
@@ -136,6 +169,9 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
 
   useEffect(() => {
     return () => {
+      replySpeechVersionRef.current++;
+      stopOfflineFrenchSpeech(replyOfflineUtteranceRef.current);
+      replyOfflineUtteranceRef.current = null;
       recognizerRef.current?.stop(false);
       recognizerRef.current = null;
       if (replyAudioRef.current) {
@@ -167,11 +203,14 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
     try {
       const res = await api.listConversations();
       setConversations(res.items);
-      if (activeConversationId) {
+      if (activeConversationId && res.items.some(item => item.id === activeConversationId)) {
         await loadSingleConversation(activeConversationId);
-      } else if (res.items.length > 0 && !currentConversation) {
+      } else if (res.items.length > 0) {
         onSelectConversationId(res.items[0].id);
         await loadSingleConversation(res.items[0].id);
+      } else {
+        setCurrentConversation(null);
+        onSelectConversationId(null);
       }
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'Erreur de chargement des conversations.');
@@ -305,12 +344,34 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
     stopAssistantVoice();
     setVoiceError(null);
     setLoadingSpeechMsgId(msgId);
-    try {
-      const audioUrl = await getOrFetchSpeechAudioUrl(cleaned, 'flux-camille-fr');
-      if (voiceMutedRef.current) {
-        setLoadingSpeechMsgId(null);
+    setReplyAudioSize(null);
+    const version = replySpeechVersionRef.current;
+    if (navigator.onLine === false) {
+      const finish = () => {
+        replyOfflineUtteranceRef.current = null;
+        setSpeakingMsgId(null);
+        setReplyVoiceLocal(false);
+      };
+      replyOfflineUtteranceRef.current = startOfflineFrenchSpeech(cleaned, finish, () => {
+        finish();
+        setVoiceError('La voix locale a échoué. La réponse texte reste disponible.');
+      });
+      setLoadingSpeechMsgId(null);
+      if (!replyOfflineUtteranceRef.current) {
+        setVoiceError('Hors ligne : aucune voix française locale disponible sur cet appareil.');
         return;
       }
+      setSpeakingMsgId(msgId);
+      setReplyVoiceLocal(true);
+      return;
+    }
+    try {
+      const { url: audioUrl, sizeBytes } = await getOrFetchSpeechAudioUrl(cleaned, 'flux-camille-fr');
+      if (replySpeechVersionRef.current !== version || voiceMutedRef.current) {
+        if (replySpeechVersionRef.current === version) setLoadingSpeechMsgId(null);
+        return;
+      }
+      setReplyAudioSize({ messageId: msgId, bytes: sizeBytes });
       if (!replyAudioRef.current) {
         replyAudioRef.current = new Audio();
       }
@@ -329,6 +390,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
       setSpeakingMsgId(msgId);
       await audio.play();
     } catch (err: unknown) {
+      if (replySpeechVersionRef.current !== version) return;
       setLoadingSpeechMsgId(null);
       setSpeakingMsgId(null);
       setVoiceError(
@@ -386,7 +448,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
   const handleSend = async (
     promptText?: string,
     studyTool?: 'COMPARATIVE_SYNTHESIS' | 'LITERATURE_REVIEW' | 'DEFENSE_PREP',
-    options?: { fromVoice?: boolean }
+    options?: { fromVoice?: boolean; attachPublication?: { id: string; title: string } }
   ) => {
     const textToSend = (promptText ?? inputMessage).trim();
     if (!textToSend || sending) return;
@@ -405,14 +467,19 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
       let targetConvId = currentConversation?.id;
       if (!targetConvId) {
         const created = await api.createConversation({
-          title: textToSend.slice(0, 48),
+          title: options?.attachPublication ? `Étude : ${options.attachPublication.title.slice(0, 42)}` : textToSend.slice(0, 48),
+          ...(options?.attachPublication ? { publicationIds: [options.attachPublication.id] } : {}),
         });
         targetConvId = created.conversation.id;
         setCurrentConversation(created.conversation);
         onSelectConversationId(targetConvId);
+      } else if (options?.attachPublication && !currentConversation?.attachedPublications.some(p => p.id === options.attachPublication!.id)) {
+        // Attach before the provider request, using the same conversation ID.
+        const updated = await api.attachPublications(targetConvId, [options.attachPublication.id]);
+        setCurrentConversation(updated.conversation);
       }
 
-      const res = await api.sendMessage(targetConvId, textToSend, studyTool);
+      const res = await api.sendMessage(targetConvId, textToSend, studyTool, selectedModel);
       setCurrentConversation(res.conversation);
       if (typeof res.aiMessagesUsedToday === 'number') {
         setUsedTodayCount(res.aiMessagesUsedToday);
@@ -538,12 +605,20 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
         `\n### ${msg.role === 'user' ? 'Question' : 'Assistant Académique GALILEO'}\n`
       );
       lines.push(msg.content);
-      if (msg.sources && msg.sources.length > 0) {
-        lines.push('\n**Sources et références vérifiées :**');
-        for (const s of msg.sources) {
-          lines.push(
-            `- *${s.publication_title}*, Page ${s.page_number || 1} (${s.section_label || 'Section'})`
-          );
+      const citations = (msg.sources || []).filter(source => !isSuggestion(source) && source.page_number != null && source.page_number > 0);
+      const suggestions = (msg.sources || []).filter(isSuggestion);
+      if (citations.length > 0) {
+        lines.push('\n**Références documentaires citées :**');
+        for (const source of citations) {
+          const url = `${window.location.origin}/doc/${encodeURIComponent(source.publication_id)}/lire?page=${source.page_number}`;
+          lines.push(`- *${source.publication_title}*, [Page ${source.page_number}](${url}) (${source.section_label || 'Section'})`);
+          if (source.excerpt) lines.push(`  > ${source.excerpt.replace(/\s+/g, ' ').trim()}`);
+        }
+      }
+      if (suggestions.length > 0) {
+        lines.push('\n**Documents suggérés (non cités comme preuve) :**');
+        for (const source of suggestions) {
+          lines.push(`- *${source.publication_title}* : ${(source.section_label || '').replace(/^SUGGESTION\s*·\s*/i, '')}`);
         }
       }
     }
@@ -677,7 +752,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                 <div>
                   <h1 className="text-sm font-bold text-[#0F2442]">Galileo IA</h1>
                   <p className="text-[11px] text-[#667385]">
-                    Assistant style ChatGPT / Gemini
+                    Assistant académique GALILEO
                   </p>
                 </div>
               </div>
@@ -861,7 +936,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                 <div className="flex items-center justify-between">
                   <span>Base documentaire connue :</span>
                   <strong className="font-tabular text-[#15803D]">
-                    {allPublications.length} ouvrages (100%)
+                    {allPublications.length} ouvrages dans le catalogue
                   </strong>
                 </div>
               </div>
@@ -903,13 +978,13 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                     {currentConversation?.title || 'Assistant GALILEO'}
                   </h2>
                   <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#E8F2FA] text-[#1F5294] text-[11px] font-semibold">
-                    Gemini Flash · Base GALILEO connectée
+                    {selectedModel === 'DEFAULT' ? assistantModelLabel(defaultModel) || 'Assistant académique' : PREMIUM_ASSISTANT_MODELS[selectedModel].label} · Base GALILEO
                   </span>
                 </div>
                 <p className="text-xs text-[#667385] truncate">
                   {isDocMode
                     ? `Mode Document actif (${attachedDocs.length}/${user.maxAttachedDocs}) · Bascule automatique sur le catalogue si la réponse est ailleurs`
-                    : `Connaissance complète de la plateforme GALILEO et des ${allPublications.length} documents · Domaine : ${user.faculty || 'Universitaire'}`}
+                    : `Recherche dans le catalogue GALILEO (${allPublications.length} documents) · Domaine : ${user.faculty || 'Universitaire'}`}
                 </p>
               </div>
             </div>
@@ -1043,13 +1118,13 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                   <p className="text-xs uppercase tracking-widest text-[#1F9EA6] font-semibold">
                     {isDocMode
                       ? 'MODE ANALYSE DOCUMENTAIRE ACTIF'
-                      : 'ASSISTANT ACADÉMIQUE GALILEO · STYLE CHATGPT & GEMINI'}
+                      : 'ASSISTANT ACADÉMIQUE GALILEO'}
                   </p>
                   <h3 className="text-xl sm:text-2xl font-bold text-[#0F2442]">
                     Bonjour {user.firstName}, comment puis-je vous aider aujourd’hui ?
                   </h3>
                   <p className="text-xs sm:text-sm text-[#667385] max-w-2xl mx-auto leading-relaxed">
-                    Je connais l’intégralité de la plateforme GALILEO et toute la base de données des documents ({allPublications.length} ouvrages). Je peux répondre à vos questions sur un livre, vous suggérer des lectures pour votre domaine (<strong>{user.faculty || 'votre filière'}</strong>), ou vous proposer un document alternatif si celui que vous consultez n’a pas la réponse.
+                    Je recherche dans le catalogue GALILEO ({allPublications.length} ouvrages) et consulte une sélection d’extraits pertinents. Je peux répondre à vos questions sur un livre, vous suggérer des lectures pour votre domaine (<strong>{user.faculty || 'votre filière'}</strong>), ou vous proposer un document alternatif si celui que vous consultez n’a pas la réponse.
                   </p>
                 </div>
 
@@ -1094,9 +1169,9 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                             <button
                               type="button"
                               onClick={() => {
-                                handleQuickAttachSuggestedBook(rec.id, rec.title);
-                                handleSend(
-                                  `Explique-moi le contenu, la problématique et les points clés du document « ${rec.title} ».`
+                                void handleSend(
+                                  `Explique-moi le contenu, la problématique et les points clés du document « ${rec.title} ».`,
+                                  undefined, { attachPublication: { id: rec.id, title: rec.title } }
                                 );
                               }}
                               className="flex-1 py-1.5 px-2 text-[11px] font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer text-center"
@@ -1139,11 +1214,9 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
               currentConversation.messages.map((msg) => {
                 const isUser = msg.role === 'user';
                 const directSources = (msg.sources || []).filter(
-                  (s) => !(s.section_label || '').startsWith('SUGGESTION ·')
+                  (s) => !isSuggestion(s) && s.page_number != null && s.page_number > 0
                 );
-                const suggestionSources = (msg.sources || []).filter((s) =>
-                  (s.section_label || '').startsWith('SUGGESTION ·')
-                );
+                const suggestionSources = (msg.sources || []).filter(isSuggestion);
 
                 return (
                   <div
@@ -1168,7 +1241,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                     </div>
 
                     <div
-                      className={`max-w-3xl rounded-2xl p-4 sm:p-5 space-y-3 ${
+                      className={`max-w-3xl min-w-0 rounded-2xl p-3 sm:p-5 space-y-3 break-words ${
                         isUser
                           ? 'bg-[#1F5294] text-white'
                           : 'bg-[#F5F7FA] border border-[#E0E5ED] text-[#0F2442] flex-1'
@@ -1179,9 +1252,14 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                           {isUser
                             ? `${user.firstName} ${user.lastName}`
                             : 'Assistant GALILEO'}
+                          {!isUser && msg.model_used && (
+                            <span className="block text-[10px] font-normal text-[#667385]">
+                              {assistantModelLabel(msg.model_used)}
+                            </span>
+                          )}
                         </span>
                         {!isUser && (
-                          <div className="flex items-center gap-3">
+                          <div className="flex flex-wrap items-center gap-3">
                             <button
                               type="button"
                               onClick={() =>
@@ -1197,7 +1275,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                 </>
                               ) : speakingMsgId === msg.id ? (
                                 <>
-                                  <VolumeX className="w-3 h-3 text-[#B91C1C]" /> Couper
+                                  <VolumeX className="w-3 h-3 text-[#B91C1C]" /> {replyVoiceLocal ? 'Couper (voix locale)' : 'Couper'}
                                 </>
                               ) : (
                                 <>
@@ -1205,6 +1283,9 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                 </>
                               )}
                             </button>
+                            {replyAudioSize?.messageId === msg.id && (
+                              <span>{formatAudioSize(replyAudioSize.bytes)}</span>
+                            )}
                             <button
                               type="button"
                               onClick={() => handleCopyMessage(msg.id, msg.content)}
@@ -1230,7 +1311,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                       {!isUser && directSources.length > 0 && (
                         <div className="pt-3 mt-3 border-t border-[#E0E5ED] space-y-2">
                           <p className="text-[11px] font-bold uppercase tracking-wider text-[#1F5294]">
-                            Sources documentaires utilisées ({directSources.length}) :
+                            Pages citées ({directSources.length}) :
                           </p>
                           <div className="grid grid-cols-1 gap-1.5">
                             {directSources.map((src) => (
@@ -1239,7 +1320,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                 className="p-2.5 rounded-xl bg-white border border-[#E0E5ED] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                               >
                                 <div className="min-w-0">
-                                  <p className="font-semibold text-[#0F2442] truncate">
+                                  <p className="font-semibold text-[#0F2442] break-words">
                                     <FileText className="w-3.5 h-3.5 inline mr-1 text-[#1F5294]" />
                                     {src.publication_title}
                                     {src.page_number ? (
@@ -1250,12 +1331,18 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                     ) : null}
                                   </p>
                                   {src.section_label && (
-                                    <p className="text-[11px] text-[#667385] truncate">
+                                    <p className="text-xs text-[#5F6D80] break-words">
                                       {src.section_label}
                                     </p>
                                   )}
+                                  {src.excerpt && (
+                                    <details className="mt-1.5">
+                                      <summary className="min-h-11 cursor-pointer flex items-center text-xs font-semibold text-[#1F5294] focus-visible:outline-2 focus-visible:outline-[#1F5294]">Voir l’extrait cité</summary>
+                                      <blockquote className="border-l-2 border-[#1F5294] pl-2 py-1 text-xs text-[#5F6D80] whitespace-pre-line break-words [overflow-wrap:anywhere]">{src.excerpt}</blockquote>
+                                    </details>
+                                  )}
                                 </div>
-                                <div className="flex items-center gap-1.5 shrink-0">
+                                <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                                   {!attachedDocs.some(
                                     (d) => d.id === src.publication_id
                                   ) && (
@@ -1267,7 +1354,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                           src.publication_title
                                         )
                                       }
-                                      className="px-2.5 py-1 text-[11px] font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-md cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
+                                      className="min-h-11 px-2.5 py-1 text-[11px] font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-md cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
                                     >
                                       <PlusCircle className="w-3 h-3 text-[#1F5294]" />
                                       Étudier ce livre
@@ -1278,12 +1365,12 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                     onClick={() =>
                                       onOpenReaderAtPage(
                                         src.publication_id,
-                                        src.page_number || 1
+                                        src.page_number!
                                       )
                                     }
-                                    className="px-2.5 py-1 text-[11px] font-semibold text-[#1F5294] bg-[#E8F2FA] hover:bg-[#D6E0ED] rounded-md cursor-pointer whitespace-nowrap"
+                                    className="min-h-11 px-2.5 py-1 text-[11px] font-semibold text-[#1F5294] bg-[#E8F2FA] hover:bg-[#D6E0ED] rounded-md cursor-pointer whitespace-nowrap"
                                   >
-                                    Ouvrir p. {src.page_number || 1}
+                                    Ouvrir p. {src.page_number}
                                   </button>
                                 </div>
                               </div>
@@ -1297,7 +1384,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                         <div className="pt-3 mt-3 border-t border-[#E0E5ED] space-y-2">
                           <p className="text-[11px] font-bold uppercase tracking-wider text-[#1F9EA6] flex items-center gap-1.5">
                             <Compass className="w-3.5 h-3.5" />
-                            Documents suggérés par l’Assistant GALILEO ({suggestionSources.length}) :
+                            Documents suggérés, non cités comme preuve ({suggestionSources.length}) :
                           </p>
                           <div className="grid grid-cols-1 gap-2">
                             {suggestionSources.map((sug) => {
@@ -1339,7 +1426,7 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                             sug.publication_title
                                           )
                                         }
-                                        className="px-2.5 py-1.5 text-[11px] font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
+                                        className="min-h-11 px-2.5 py-1.5 text-[11px] font-semibold text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg cursor-pointer whitespace-nowrap inline-flex items-center gap-1"
                                       >
                                         <PlusCircle className="w-3.5 h-3.5" />
                                         Associer au chat
@@ -1348,11 +1435,11 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                                     <button
                                       type="button"
                                       onClick={() =>
-                                        onOpenReaderAtPage(sug.publication_id, 1)
+                                        onOpenPublicationDetail(sug.publication_id)
                                       }
-                                      className="px-2.5 py-1.5 text-[11px] font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-lg cursor-pointer whitespace-nowrap"
+                                      className="min-h-11 px-2.5 py-1.5 text-[11px] font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] border border-[#E0E5ED] rounded-lg cursor-pointer whitespace-nowrap"
                                     >
-                                      Lire le livre
+                                      Voir la fiche
                                     </button>
                                   </div>
                                 </div>
@@ -1480,6 +1567,24 @@ export const AssistantView: React.FC<AssistantViewProps> = ({
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
+            )}
+
+            {canChooseModel && (
+              <label className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[#0F2442]">
+                Modèle IA
+                <select
+                  aria-label="Modèle IA"
+                  value={selectedModel}
+                  disabled={sending || voiceInputStatus !== 'idle'}
+                  onChange={event => setModelChoice(event.target.value as AssistantModelChoice)}
+                  className="max-w-full rounded-lg border border-[#E0E5ED] bg-[#F5F7FA] px-2 py-2 text-xs text-[#0F2442] disabled:opacity-60"
+                  title="S’applique aux prochains messages ; chaque envoi utilise le quota habituel. Choix verrouillé pendant la dictée et l’envoi."
+                >
+                  <option value="DEFAULT">{assistantModelLabel(defaultModel) || 'Modèle par défaut'} (par défaut)</option>
+                  <option value="SOL">{PREMIUM_ASSISTANT_MODELS.SOL.label}</option>
+                  <option value="TERRA">{PREMIUM_ASSISTANT_MODELS.TERRA.label}</option>
+                </select>
+              </label>
             )}
 
             <form

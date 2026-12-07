@@ -1,0 +1,67 @@
+import assert from 'node:assert/strict';
+import {createRequire} from 'node:module';
+const require = createRequire(process.env.PLAYWRIGHT_NODE_MODULES ? process.env.PLAYWRIGHT_NODE_MODULES+'/package.json' : '/tmp/m1-browser/package.json');
+const chromium = require('@sparticuz/chromium').default;
+const {chromium: pw}=require('playwright-core');
+const base=process.env.TEST_URL||'http://127.0.0.1:4377';
+const email=process.env.TEST_EMAIL;
+const testPassphrase=process.env.TEST_PASSWORD;
+assert.ok(email&&testPassphrase,'Set TEST_EMAIL and TEST_PASSWORD for the local fixture account');
+const b=await pw.launch({executablePath:await chromium.executablePath(), args:chromium.args.filter(x=>!x.includes('disable-service-worker')), headless:true});
+try {
+ const c=await b.newContext({viewport:{width:390,height:844}, serviceWorkers:'allow'});
+ const p=await c.newPage(); const errors=[]; p.on('pageerror',e=>errors.push(String(e)));
+ await c.route('**/*', route => {
+   const u=new URL(route.request().url());
+   return u.origin===base || u.protocol==='blob:' ? route.continue() : route.abort();
+ });
+ await p.goto(base+'/doc/pub-dist-sys');
+ const login=await p.evaluate(async({email,password})=>{
+  const r=await fetch('/api/v1/auth/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({email,password})});
+  const data=await r.json(); if(r.ok) localStorage.setItem('galileo_auth_token',data.token); return r.status;
+ },{email,password:testPassphrase});
+ assert.equal(login,200);
+ await p.reload();
+ await p.getByRole('button',{name:'Enregistrer hors ligne',exact:true}).waitFor();
+ await p.waitForFunction(()=>Boolean(navigator.serviceWorker.controller));
+ await p.waitForFunction(()=>Boolean(localStorage.getItem('galileo_offline_session_v1')));
+ await p.getByRole('button',{name:'Enregistrer hors ligne',exact:true}).click();
+ await p.getByRole('button',{name:/Enregistré hors ligne/}).waitFor();
+ await p.getByRole('button',{name:'Mes documents hors ligne',exact:true}).click();
+ await p.getByRole('heading',{name:'Mes documents hors ligne'}).waitFor();
+ await p.getByText('Introduction aux systèmes distribués',{exact:true}).waitFor();
+ const cacheNames=await p.evaluate(async()=>{const names=await caches.keys(); const entries=await Promise.all(names.map(async n=>(await (await caches.open(n)).keys()).map(r=>r.url))); return {names,entries:entries.flat()};});
+ assert.ok(cacheNames.names.some(n=>n.startsWith('galileo-public-shell-')));
+ assert.ok(cacheNames.entries.every(url=>!url.includes('/api/')&&!url.includes('token=')&&!url.endsWith('.pdf')));
+ console.log('shell cache entries',cacheNames.entries.length);
+ await c.setOffline(true);
+ await p.reload({waitUntil:'domcontentloaded'});
+ await p.getByText('Connexion indisponible · lecture locale uniquement',{exact:true}).waitFor();
+ await p.getByText('Introduction aux systèmes distribués',{exact:true}).waitFor();
+ await p.getByRole('button',{name:'Lire le PDF',exact:true}).click();
+ const frame=p.locator('iframe[title="Lecteur PDF hors ligne"]');
+ await frame.waitFor();
+ const url=await frame.getAttribute('src');
+ assert.ok(url.startsWith('blob:'));
+ const bytes=await p.evaluate(async url=>(await (await fetch(url)).arrayBuffer()).byteLength,url);
+ assert.equal(bytes,5013);
+ console.log('PDF local offline',bytes,'octets');
+ await p.screenshot({path:'output/p7/offline-mobile.png'});
+ await p.getByRole('button',{name:'Supprimer',exact:true}).click();
+ await p.getByText(/Aucun document enregistré/).waitFor();
+ await c.setOffline(false);
+ await p.goto(base+'/doc/pub-dist-sys');
+ await p.getByRole('button',{name:'Enregistrer hors ligne',exact:true}).click();
+ await p.getByRole('button',{name:/Enregistré hors ligne/}).waitFor();
+ await p.getByRole('button',{name:'Mes documents hors ligne',exact:true}).click();
+ await p.getByRole('button',{name:'Déconnexion et suppression locale'}).click();
+ await p.waitForFunction(()=>!localStorage.getItem('galileo_auth_token')&&!localStorage.getItem('galileo_offline_session_v1'));
+ await p.waitForFunction(async()=> {
+  const req=indexedDB.open('galileo_offline_pdfs_v1',1);
+  return await new Promise(resolve=>{req.onsuccess=()=>{let db=req.result;let q=db.transaction('documents').objectStore('documents').count();q.onsuccess=()=>{resolve(q.result===0);db.close()};q.onerror=()=>{db.close();resolve(false)}};req.onerror=()=>resolve(false)});
+ });
+ await p.goto(base+'/hors-ligne');
+ await p.getByText(/Reconnectez-vous en ligne avec votre compte/).waitFor();
+ assert.deepEqual(errors,[]);
+ console.log('suppression manuelle, purge logout, compte isolé, aucune pageerror');
+} finally {await b.close();}

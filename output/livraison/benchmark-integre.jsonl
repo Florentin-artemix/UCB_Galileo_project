@@ -1,0 +1,5 @@
+{"q":"reseaux quasar","ms":0.61,"total":1,"items":1,"responseBytes":1284,"firstId":"d4-bench-1999"}
+{"q":"quasar","ms":0.34,"total":1,"items":1,"responseBytes":1284,"firstId":"d4-bench-1999"}
+{"q":"notice","ms":2.22,"total":1999,"items":24,"responseBytes":29483,"firstId":"d4-bench-0"}
+{"q":"algorithme réseaux","ms":0.46,"total":1,"items":1,"responseBytes":1284,"firstId":"d4-bench-1999"}
+{"assistantInputChars":27123,"assistantInputBytes":28126,"milliseconds":71.1,"containsRelevantMarker":true,"source":[{"id":"d4-bench-1999","page":3}],"recommendations":["d4-bench-1999"]}
