@@ -1,0 +1,46 @@
+{
+  "result": [
+    {
+      "name": "Catalogue filtré et retour fiche",
+      "status": "PASS"
+    },
+    {
+      "name": "Absence reconnue, réponse simulée sans citation",
+      "status": "PASS"
+    },
+    {
+      "name": "Citation fictive, vrai pipeline serveur, page exacte",
+      "status": "PASS"
+    }
+  ],
+  "errors": [],
+  "externalRequestsBlocked": 1,
+  "mockCalls": [
+    {
+      "question": "AUDIT-ABSENCE : Combien de cristaux ZXQ-793 ont été mesurés ?",
+      "model": "gpt-6-luna",
+      "strictSchema": true,
+      "sourceIndex": null,
+      "selectedSourceIndices": [],
+      "groundingInstruction": [
+        "2. **Connaissance complète de la base de données des documents** : Tu as accès au répertoire intégral de tous les documents publiés sur GALILEO (titres, auteurs, promoteurs, facultés, domaines, résumés) ainsi qu'aux extraits paginés fournis.",
+        "   - **RÈGLE CRUCIALE** : Si le document attaché (ou ciblé) ne contient PAS la réponse à la question posée, dis-le clairement et **propose immédiatement à l'utilisateur le(s) autre(s) document(s) de la base de données GALILEO où il peut trouver la réponse** (ou le document le plus proche thématiquement), en indiquant pourquoi ce document l'aidera et en ajoutant son identifiant exact dans \"recommendedPublicationIds\".",
+        "5. **Exactitude stricte des citations et identifiants** : N'invente jamais un document, une page ou un identifiant absent du contexte fourni. Indique dans \"selectedSourceIndices\" uniquement les indices entiers valides des sources [SOURCE_X] effectivement utilisées, et dans \"recommendedPublicationIds\" uniquement des IDs exacts présents dans le répertoire du catalogue publié."
+      ]
+    },
+    {
+      "question": "AUDIT-CITATION : Quels algorithmes de consensus Raft et Paxos et quel théorème CAP sont cités ?",
+      "model": "gpt-6-luna",
+      "strictSchema": true,
+      "sourceIndex": 0,
+      "selectedSourceIndices": [
+        0
+      ],
+      "groundingInstruction": [
+        "2. **Connaissance complète de la base de données des documents** : Tu as accès au répertoire intégral de tous les documents publiés sur GALILEO (titres, auteurs, promoteurs, facultés, domaines, résumés) ainsi qu'aux extraits paginés fournis.",
+        "   - **RÈGLE CRUCIALE** : Si le document attaché (ou ciblé) ne contient PAS la réponse à la question posée, dis-le clairement et **propose immédiatement à l'utilisateur le(s) autre(s) document(s) de la base de données GALILEO où il peut trouver la réponse** (ou le document le plus proche thématiquement), en indiquant pourquoi ce document l'aidera et en ajoutant son identifiant exact dans \"recommendedPublicationIds\".",
+        "5. **Exactitude stricte des citations et identifiants** : N'invente jamais un document, une page ou un identifiant absent du contexte fourni. Indique dans \"selectedSourceIndices\" uniquement les indices entiers valides des sources [SOURCE_X] effectivement utilisées, et dans \"recommendedPublicationIds\" uniquement des IDs exacts présents dans le répertoire du catalogue publié."
+      ]
+    }
+  ]
+}

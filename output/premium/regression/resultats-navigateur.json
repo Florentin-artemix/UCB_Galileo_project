@@ -1,0 +1,83 @@
+{
+  "result": [
+    {
+      "name": "Accueil — catalogue limité à trois et total exact affiché",
+      "status": "PASS"
+    },
+    {
+      "name": "Catalogue filtré et retour fiche",
+      "status": "PASS"
+    },
+    {
+      "name": "Absence reconnue, réponse simulée sans citation",
+      "status": "PASS"
+    },
+    {
+      "name": "Citation fictive, vrai pipeline serveur, page exacte",
+      "status": "PASS"
+    },
+    {
+      "name": "Recommandation — Interroger ce livre crée une seule conversation avec rattachement préalable",
+      "status": "PASS"
+    }
+  ],
+  "errors": [],
+  "externalRequestsBlocked": 2,
+  "mockCalls": [
+    {
+      "question": "AUDIT-ABSENCE : Combien de cristaux ZXQ-793 ont été mesurés ?",
+      "model": "gpt-6-luna",
+      "strictSchema": true,
+      "sourceIndex": null,
+      "documentTitle": null,
+      "publicationId": null,
+      "documentMode": true,
+      "selectedSourceIndices": [],
+      "groundingInstruction": [
+        "2. **Connaissance complète de la base de données des documents** : Le moteur local recherche dans tous les documents publiés; tu reçois une sélection bornée de notices et extraits paginés pertinents. Ne prétends jamais avoir consulté l'intégralité du catalogue ou des documents.",
+        "4. **Réponse fondée sur les extraits fournis & reconnaissance explicite des limites** :",
+        "   - Si l'utilisateur pose une question sur un document attaché (ou un document précis) et que les extraits fournis étayent la réponse, réponds en citant la page exacte (ex: *Page 2*).",
+        "   - **RÈGLE CRUCIALE** : Si les extraits fournis ne permettent pas de répondre, dis explicitement « Je ne trouve pas la réponse dans les extraits consultés. » Ne prétends pas que le document entier ne contient pas la réponse. N'invente ni réponse documentaire ni citation; laisse selectedSourceIndices vide si aucun extrait ne soutient la réponse. Si un autre extrait soutient la réponse, cite-le comme autre document. Une suggestion thématique du catalogue est une piste, pas une preuve. Distingue clairement une éventuelle connaissance générale des faits étayés par les extraits.",
+        "5. **Exactitude stricte des citations et identifiants** : N'invente jamais un document, une page ou un identifiant absent du contexte fourni. Indique dans \"selectedSourceIndices\" uniquement les indices entiers valides des sources [SOURCE_X] effectivement utilisées, et dans \"recommendedPublicationIds\" uniquement des IDs exacts présents dans la sélection de notices fournie."
+      ]
+    },
+    {
+      "question": "AUDIT-CITATION : Quels algorithmes de consensus Raft et Paxos et quel théorème CAP sont cités ?",
+      "model": "gpt-6-luna",
+      "strictSchema": true,
+      "sourceIndex": 0,
+      "documentTitle": null,
+      "publicationId": null,
+      "documentMode": true,
+      "selectedSourceIndices": [
+        0
+      ],
+      "groundingInstruction": [
+        "2. **Connaissance complète de la base de données des documents** : Le moteur local recherche dans tous les documents publiés; tu reçois une sélection bornée de notices et extraits paginés pertinents. Ne prétends jamais avoir consulté l'intégralité du catalogue ou des documents.",
+        "4. **Réponse fondée sur les extraits fournis & reconnaissance explicite des limites** :",
+        "   - Si l'utilisateur pose une question sur un document attaché (ou un document précis) et que les extraits fournis étayent la réponse, réponds en citant la page exacte (ex: *Page 2*).",
+        "   - **RÈGLE CRUCIALE** : Si les extraits fournis ne permettent pas de répondre, dis explicitement « Je ne trouve pas la réponse dans les extraits consultés. » Ne prétends pas que le document entier ne contient pas la réponse. N'invente ni réponse documentaire ni citation; laisse selectedSourceIndices vide si aucun extrait ne soutient la réponse. Si un autre extrait soutient la réponse, cite-le comme autre document. Une suggestion thématique du catalogue est une piste, pas une preuve. Distingue clairement une éventuelle connaissance générale des faits étayés par les extraits.",
+        "5. **Exactitude stricte des citations et identifiants** : N'invente jamais un document, une page ou un identifiant absent du contexte fourni. Indique dans \"selectedSourceIndices\" uniquement les indices entiers valides des sources [SOURCE_X] effectivement utilisées, et dans \"recommendedPublicationIds\" uniquement des IDs exacts présents dans la sélection de notices fournie."
+      ]
+    },
+    {
+      "question": "Explique-moi le contenu, la problématique et les points clés du document « Introduction aux systèmes distribués ».",
+      "model": "gpt-6-luna",
+      "strictSchema": true,
+      "sourceIndex": 0,
+      "documentTitle": "Introduction aux systèmes distribués",
+      "publicationId": "pub-dist-sys",
+      "documentMode": true,
+      "selectedSourceIndices": [
+        0
+      ],
+      "groundingInstruction": [
+        "2. **Connaissance complète de la base de données des documents** : Le moteur local recherche dans tous les documents publiés; tu reçois une sélection bornée de notices et extraits paginés pertinents. Ne prétends jamais avoir consulté l'intégralité du catalogue ou des documents.",
+        "4. **Réponse fondée sur les extraits fournis & reconnaissance explicite des limites** :",
+        "   - Si l'utilisateur pose une question sur un document attaché (ou un document précis) et que les extraits fournis étayent la réponse, réponds en citant la page exacte (ex: *Page 2*).",
+        "   - **RÈGLE CRUCIALE** : Si les extraits fournis ne permettent pas de répondre, dis explicitement « Je ne trouve pas la réponse dans les extraits consultés. » Ne prétends pas que le document entier ne contient pas la réponse. N'invente ni réponse documentaire ni citation; laisse selectedSourceIndices vide si aucun extrait ne soutient la réponse. Si un autre extrait soutient la réponse, cite-le comme autre document. Une suggestion thématique du catalogue est une piste, pas une preuve. Distingue clairement une éventuelle connaissance générale des faits étayés par les extraits.",
+        "5. **Exactitude stricte des citations et identifiants** : N'invente jamais un document, une page ou un identifiant absent du contexte fourni. Indique dans \"selectedSourceIndices\" uniquement les indices entiers valides des sources [SOURCE_X] effectivement utilisées, et dans \"recommendedPublicationIds\" uniquement des IDs exacts présents dans la sélection de notices fournie."
+      ]
+    }
+  ]
+}

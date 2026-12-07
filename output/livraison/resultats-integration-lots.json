@@ -1,0 +1,37 @@
+{
+  "result": [
+    {
+      "name": "P4 — auth anonyme et compte inactif",
+      "status": "PASS"
+    },
+    {
+      "name": "P4 — synthèse simulée, débit normalisé, cache sans doublon, quota et jeton",
+      "status": "PASS"
+    },
+    {
+      "name": "P5 — dépôt, corrections, resoumission, approbation, droits et historique",
+      "status": "PASS"
+    },
+    {
+      "name": "P6 — Range PDF exact, suffixe, plage ouverte, HEAD, refus",
+      "status": "PASS"
+    },
+    {
+      "name": "D4 — recherche insensible aux accents et pagination stable",
+      "status": "PASS"
+    },
+    {
+      "name": "D3 — reprise depuis tableau de bord à la page enregistrée",
+      "status": "PASS"
+    },
+    {
+      "name": "P7 — enregistrer PDF, hors ligne avec rechargement, lire, purge et autre compte",
+      "status": "PASS"
+    }
+  ],
+  "errors": [],
+  "blockedExternalRequests": 5,
+  "providerMocks": [
+    "[AUDIT-DEEPGRAM-MOCK] {\"normalizedCharacters\":31}"
+  ]
+}

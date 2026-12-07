@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# SQLite, uploaded PDFs and voice cache are local/persistent data
+data/
+*.db
+*.db-shm
+*.db-wal

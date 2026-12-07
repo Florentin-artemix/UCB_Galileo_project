@@ -1,6 +1,7 @@
 import {
   UserProfile,
   Publication,
+  PublicationDecision,
   PublicationPage,
   Conversation,
   ForumTopic,
@@ -14,9 +15,10 @@ import {
   StorageSettingsView,
   SuggestedPublication,
   AccountType,
+  AssistantModelChoice,
 } from '../types/galileo';
 
-const AUTH_TOKEN_STORAGE_KEY = 'galileo_auth_token';
+import { AUTH_TOKEN_STORAGE_KEY, purgeOfflineDocuments } from './offlineDocuments';
 
 function readStoredAuthToken(): string | null {
   try {
@@ -32,6 +34,7 @@ function readStoredAuthToken(): string | null {
 let currentAuthToken: string | null = readStoredAuthToken();
 
 export function setApiAuthToken(token: string | null) {
+  if (!token || currentAuthToken !== token) purgeOfflineDocuments();
   currentAuthToken = token;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
@@ -78,6 +81,10 @@ async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T
 }
 
 export const api = {
+  getPublicConfig() {
+    return requestJson<{ demoMode: boolean; aiProvider: string; aiModel: string }>('/api/v1/config');
+  },
+
   // Auth & Profile
   demoSwitch(demoUserId: string) {
     return requestJson<{ token: string | null; user: UserProfile | null }>('/api/v1/auth/demo-switch', {
@@ -136,12 +143,14 @@ export const api = {
     year?: string;
     domain?: string;
     sort?: string;
+    limit?: number;
+    page?: number;
   } = {}) {
     const qs = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
-      if (v) qs.set(k, v);
+      if (v) qs.set(k, String(v));
     });
-    return requestJson<{ items: Publication[]; total: number }>(`/api/v1/publications?${qs.toString()}`);
+    return requestJson<{ items: Publication[]; total: number; limit?: number; page?: number; pages?: number }>(`/api/v1/publications?${qs.toString()}`);
   },
   getPublication(id: string) {
     return requestJson<{
@@ -175,6 +184,7 @@ export const api = {
       };
       summaryProposedByAi?: boolean;
       pageCount: number;
+      probablyScanned: boolean;
       extractionMethod: string;
     }>('/api/v1/publications/extract-preview', {
       method: 'POST',
@@ -186,6 +196,18 @@ export const api = {
       method: 'POST',
       body: formData,
     });
+  },
+
+  resubmitPublication(id: string, file: File) {
+    const form = new FormData();
+    form.append('file', file);
+    return requestJson<{ publication: Publication; pagesExtracted: number }>(`/api/v1/publications/${encodeURIComponent(id)}/resubmit`, { method: 'POST', body: form });
+  },
+  getPublicationDecisions(id: string) {
+    return requestJson<{ items: PublicationDecision[] }>(`/api/v1/publications/${encodeURIComponent(id)}/decisions`);
+  },
+  getMySubmissions() {
+    return requestJson<{ items: Publication[] }>('/api/v1/me/submissions');
   },
 
   // Dashboard, Favorites, History & Notifications
@@ -270,7 +292,8 @@ export const api = {
   sendMessage(
     conversationId: string,
     content: string,
-    studyTool?: 'COMPARATIVE_SYNTHESIS' | 'LITERATURE_REVIEW' | 'DEFENSE_PREP'
+    studyTool?: 'COMPARATIVE_SYNTHESIS' | 'LITERATURE_REVIEW' | 'DEFENSE_PREP',
+    modelChoice?: AssistantModelChoice
   ) {
     return requestJson<{
       conversation: Conversation;
@@ -281,7 +304,7 @@ export const api = {
       dailyAiMessages?: number;
     }>(`/api/v1/conversations/${conversationId}/messages`, {
       method: 'POST',
-      body: JSON.stringify({ content, studyTool }),
+      body: JSON.stringify({ content, studyTool, modelChoice }),
     });
   },
 
@@ -384,6 +407,12 @@ export const api = {
       body: JSON.stringify({ reason }),
     });
   },
+  requestPublicationCorrections(id: string, reason: string) {
+    return requestJson<{ publication: Publication }>(`/api/v1/admin/publications/${encodeURIComponent(id)}/request-corrections`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    });
+  },
   listReports() {
     return requestJson<{ items: ReportItem[] }>('/api/v1/admin/reports');
   },
@@ -450,7 +479,7 @@ export const api = {
     return requestJson<AISettingsView>('/api/v1/admin/ai-settings');
   },
   updateAISettings(payload: {
-    provider: 'GEMINI' | 'OPENAI' | 'ANTHROPIC' | 'CUSTOM';
+    provider: 'OPENAI' | 'ANTHROPIC' | 'CUSTOM';
     model: string;
     baseUrl?: string;
     timeoutSeconds?: number;

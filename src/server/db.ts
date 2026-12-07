@@ -2,6 +2,7 @@ import Database from 'better-sqlite3';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
+import { initCatalogSearch } from './catalogSearch.js';
 import { writeSeedPdfFile, GeneratedPdfPage } from './pdfGenerator.js';
 
 const DATA_DIR = process.env.DATA_DIR || path.resolve(process.cwd(), 'data');
@@ -63,6 +64,33 @@ export function maskApiKey(plainKey: string): string {
 export function hashPassword(password: string): string {
   const salt = 'galileo_academic_salt_2026';
   return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+export function resolveDefaultOpenAIModel(): string {
+  const model = (process.env.AI_MODEL_DEFAULT || '').trim();
+  return model && !/^gemini/i.test(model) ? model : 'gpt-6-luna';
+}
+
+export function resolveDefaultAITimeoutSeconds(): number {
+  const value = Number(process.env.AI_TIMEOUT_SECONDS || 60);
+  return Number.isFinite(value) ? Math.min(180, Math.max(10, Math.round(value))) : 60;
+}
+
+export function migrateAISettings(): void {
+  db.transaction(() => {
+    const now = new Date().toISOString();
+    // Never carry a Gemini credential over to OpenAI.
+    db.prepare(`UPDATE ai_settings SET provider_code='OPENAI', api_key_encrypted='',
+      base_url=NULL, model=?, timeout_seconds=?, updated_by='Système (Migration M1)', updated_at=?
+      WHERE UPPER(provider_code)='GEMINI'`).run(resolveDefaultOpenAIModel(), resolveDefaultAITimeoutSeconds(), now);
+    // A pre-existing database can have no active settings row.
+    const active = db.prepare('SELECT id FROM ai_settings WHERE is_active=1 LIMIT 1').get();
+    if (!active) {
+      db.prepare(`INSERT INTO ai_settings (id, provider_code, api_key_encrypted, base_url, model, timeout_seconds,
+        is_active, updated_by, updated_at) VALUES (?, 'OPENAI', '', NULL, ?, ?, 1, 'Système (Migration M1)', ?)`)
+        .run('ai-' + crypto.randomUUID(), resolveDefaultOpenAIModel(), resolveDefaultAITimeoutSeconds(), now);
+    }
+  })();
 }
 
 export function initDatabase() {
@@ -169,6 +197,17 @@ export function initDatabase() {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS publication_decisions (
+      id TEXT PRIMARY KEY,
+      publication_id TEXT NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
+      actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+      action TEXT NOT NULL,
+      reason TEXT,
+      file_id TEXT REFERENCES stored_files(id) ON DELETE SET NULL,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_publication_decisions_pub ON publication_decisions(publication_id, created_at);
+
     CREATE TABLE IF NOT EXISTS conversations (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -192,7 +231,24 @@ export function initDatabase() {
       role TEXT NOT NULL,
       content TEXT NOT NULL,
       status TEXT NOT NULL DEFAULT 'COMPLETED',
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      model_used TEXT
+    );
+
+    -- Daily counters deliberately independent of conversations and messages:
+    -- deleting a conversation must not restore already consumed quota.
+    CREATE TABLE IF NOT EXISTS ai_message_usage (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      usage_day TEXT NOT NULL,
+      message_count INTEGER NOT NULL DEFAULT 0 CHECK(message_count >= 0),
+      PRIMARY KEY (user_id, usage_day)
+    );
+
+    CREATE TABLE IF NOT EXISTS voice_usage (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      usage_day TEXT NOT NULL,
+      characters INTEGER NOT NULL DEFAULT 0 CHECK(characters >= 0),
+      PRIMARY KEY (user_id, usage_day)
     );
 
     CREATE TABLE IF NOT EXISTS message_sources (
@@ -201,6 +257,7 @@ export function initDatabase() {
       publication_id TEXT NOT NULL REFERENCES publications(id) ON DELETE CASCADE,
       publication_title TEXT NOT NULL,
       page_number INTEGER,
+      source_kind TEXT NOT NULL DEFAULT 'CITATION',
       section_label TEXT,
       excerpt TEXT,
       created_at TEXT NOT NULL
@@ -306,15 +363,32 @@ export function initDatabase() {
 
     CREATE TABLE IF NOT EXISTS ai_settings (
       id TEXT PRIMARY KEY,
-      provider_code TEXT NOT NULL DEFAULT 'GEMINI',
+      provider_code TEXT NOT NULL DEFAULT 'OPENAI',
       api_key_encrypted TEXT NOT NULL DEFAULT '',
       base_url TEXT,
-      model TEXT NOT NULL DEFAULT 'gemini-flash-latest',
+      model TEXT NOT NULL DEFAULT 'gpt-6-luna',
       timeout_seconds INTEGER NOT NULL DEFAULT 60,
       is_active INTEGER NOT NULL DEFAULT 1,
       updated_by TEXT,
       updated_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS ai_usage_logs (
+      id TEXT PRIMARY KEY,
+      task_type TEXT NOT NULL,
+      provider_code TEXT NOT NULL,
+      model TEXT NOT NULL,
+      input_tokens INTEGER NOT NULL DEFAULT 0,
+      output_tokens INTEGER NOT NULL DEFAULT 0,
+      cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+      reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+      total_tokens INTEGER NOT NULL DEFAULT 0,
+      latency_ms INTEGER NOT NULL DEFAULT 0,
+      status TEXT NOT NULL,
+      error_code TEXT,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_ai_usage_logs_created ON ai_usage_logs(created_at);
 
     CREATE TABLE IF NOT EXISTS audit_logs (
       id TEXT PRIMARY KEY,
@@ -334,10 +408,36 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages(conversation_id);
   `);
 
+  // Previous conversations remain readable; old model identities are unknown.
+  const messageColumns = db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>;
+  if (!messageColumns.some(col => col.name === 'model_used')) {
+    db.exec('ALTER TABLE messages ADD COLUMN model_used TEXT');
+  }
+
+  // Explicitly distinguish documentary citations from reading suggestions.
+  const sourceColumns = db.prepare('PRAGMA table_info(message_sources)').all() as Array<{ name: string }>;
+  if (!sourceColumns.some((col) => col.name === 'source_kind')) {
+    db.exec(`ALTER TABLE message_sources ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'CITATION';
+      UPDATE message_sources SET source_kind = 'SUGGESTION', page_number = NULL
+      WHERE section_label LIKE 'SUGGESTION ·%' AND page_number = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM publication_pages pp
+          WHERE pp.publication_id = message_sources.publication_id
+            AND pp.page_number = message_sources.page_number
+            AND pp.section_label = message_sources.section_label
+        );`);
+  }
+
   // Idempotent migration: ensure matricule column exists on pre-existing databases
   const userColumns = db.prepare('PRAGMA table_info(users)').all() as Array<{ name: string }>;
   if (!userColumns.some((col) => col.name === 'matricule')) {
     db.exec('ALTER TABLE users ADD COLUMN matricule TEXT');
+  }
+
+  // Additive migration: preserve prior publications and all existing decisions.
+  const publicationColumns = db.prepare('PRAGMA table_info(publications)').all() as Array<{ name: string }>;
+  if (!publicationColumns.some(col => col.name === 'probably_scanned')) {
+    db.exec('ALTER TABLE publications ADD COLUMN probably_scanned INTEGER NOT NULL DEFAULT 0');
   }
 
   // Unique index on users(matricule); fall back to non-unique index if legacy duplicates exist
@@ -358,6 +458,19 @@ export function initDatabase() {
   `);
 
   seedInitialDataIfNeeded();
+  migrateAISettings();
+  initCatalogSearch(db);
+
+  // Backfill legacy usage without resetting already recorded usage (including deleted chats).
+  db.exec(`
+    INSERT INTO ai_message_usage (user_id, usage_day, message_count)
+    SELECT c.user_id, substr(m.created_at, 1, 10), COUNT(*)
+      FROM messages m JOIN conversations c ON c.id = m.conversation_id
+      WHERE m.role = 'user'
+      GROUP BY c.user_id, substr(m.created_at, 1, 10)
+      ON CONFLICT(user_id, usage_day) DO UPDATE SET
+        message_count = MAX(ai_message_usage.message_count, excluded.message_count);
+  `);
 
   // Upgrade demo message msg-demo-2 with rich Markdown + LaTeX equation & comparison table
   const richDemoReply = `D’après le travail **Introduction aux systèmes distribués** de Jean-Baptiste M. (2024-2025) :
@@ -433,7 +546,9 @@ function seedInitialDataIfNeeded() {
   }
 
   // 2. Demo Accounts (clearly marked is_demo = 1 as required by specification)
-  const demoPass = hashPassword('Galileo2026!');
+  const demoPass = hashPassword(
+    process.env.DEMO_ACCOUNT_PASSWORD || crypto.randomBytes(32).toString('hex')
+  );
   const insertUser = db.prepare(`
     INSERT INTO users (id, email, password_hash, first_name, last_name, institution, faculty, status, is_demo, created_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, ?, ?)
@@ -1112,15 +1227,15 @@ function seedInitialDataIfNeeded() {
   insertNotif.run('notif-2', 'user-aline', 'FORUM', 'Nouvelles réponses dans le forum', 'Jean-Baptiste M. et Sarah N. ont répondu à votre discussion « Comment bien structurer un mémoire scientifique ? ».', null, now);
   insertNotif.run('notif-3', 'user-aline', 'SUBMISSION', 'Document en cours de modération', 'Votre soumission est en cours de vérification des métadonnées par l’équipe académique.', null, now);
 
-  // 11. Default AI Settings (GEMINI FLASH active by default for low token usage)
+  // 11. Default AI Settings (OpenAI active by default)
   db.prepare(`
     INSERT INTO ai_settings (id, provider_code, api_key_encrypted, base_url, model, timeout_seconds, is_active, updated_by, updated_at)
-    VALUES ('ai-default', 'GEMINI', '', null, 'gemini-flash-latest', 60, 1, 'Système (Initialisation)', ?)
-  `).run(now);
+    VALUES ('ai-default', 'OPENAI', '', null, ?, ?, 1, 'Système (Initialisation)', ?)
+  `).run(resolveDefaultOpenAIModel(), resolveDefaultAITimeoutSeconds(), now);
 
   // 12. Initial Audit Log
   db.prepare(`
     INSERT INTO audit_logs (id, actor_user_id, actor_name, action, resource_type, resource_id, metadata, created_at)
-    VALUES ('audit-init-1', 'user-admin', 'Sarah N.', 'AI_SETTINGS_INITIALIZED', 'ai_settings', 'ai-default', '{"provider":"GEMINI","model":"gemini-flash-latest"}', ?)
-  `).run(now);
+    VALUES ('audit-init-1', 'user-admin', 'Sarah N.', 'AI_SETTINGS_INITIALIZED', 'ai_settings', 'ai-default', ?, ?)
+  `).run(JSON.stringify({provider: 'OPENAI', model: resolveDefaultOpenAIModel()}), now);
 }

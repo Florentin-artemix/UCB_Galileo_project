@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Heart,
   FileText,
@@ -22,6 +22,7 @@ import {
   AppView,
   UserProfile,
   Publication,
+  PublicationDecision,
   NotificationItem,
   ReportItem,
   AuditLogItem,
@@ -29,6 +30,72 @@ import {
   StorageSettingsView,
 } from '../types/galileo';
 import { api } from '../services/api';
+
+const publicationStatusLabel = (status: Publication['status']) => ({
+  en_attente_validation: 'En attente de validation',
+  corrections_demandees: 'Corrections demandées',
+  publié: 'Publié',
+  rejeté: 'Rejeté',
+})[status];
+
+const decisionLabels: Record<PublicationDecision['action'], string> = {
+  SUBMITTED: 'Dépôt enregistré', CORRECTIONS_REQUESTED: 'Corrections demandées',
+  RESUBMITTED: 'Correction transmise', APPROVED: 'Publication validée', REJECTED: 'Rejet',
+};
+
+function DecisionHistory({ publicationId }: { publicationId: string }) {
+  const [open, setOpen] = useState(false);
+  const [items, setItems] = useState<PublicationDecision[] | null>(null);
+  const [error, setError] = useState('');
+  const toggle = async () => {
+    if (open) { setOpen(false); return; }
+    setOpen(true); setItems(null); setError('');
+    try { const data = await api.getPublicationDecisions(publicationId); setItems(data.items); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Impossible de charger l’historique.'); }
+  };
+  return <div className="space-y-2 text-xs">
+    <button type="button" onClick={toggle} aria-expanded={open}
+      className="min-h-11 font-semibold text-[#1F5294] hover:underline">Historique des décisions {open ? '−' : '+'}</button>
+    {open && <div className="border-l-2 border-[#E0E5ED] pl-3 space-y-2">
+      {error ? <p role="alert" className="text-[#B91C1C]">{error}</p> : items === null ? <p role="status">Chargement…</p>
+        : items.length === 0 ? <p>Aucun historique enregistré pour ce dépôt antérieur.</p>
+          : items.map(item => <div key={item.id}>
+            <p className="font-semibold text-[#0F2442]">{decisionLabels[item.action]} · {new Date(item.created_at).toLocaleString('fr-FR')}</p>
+            {item.reason && <p className="break-words text-[#667385]">{item.reason}</p>}
+          </div>)}
+    </div>}
+  </div>;
+}
+
+function CorrectionUpload({ publicationId, onDone }: { publicationId: string; onDone: () => Promise<void> }) {
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [rights, setRights] = useState(false);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!file || !rights || busy) return;
+    setBusy(true); setError('');
+    try { await api.resubmitPublication(publicationId, file); await onDone(); }
+    catch (err) { setError(err instanceof Error ? err.message : 'Impossible de transmettre la correction.'); }
+    finally { setBusy(false); }
+  };
+  return <form onSubmit={submit} className="rounded-lg bg-[#F5F7FA] p-3 space-y-2">
+    <label className="block text-xs font-semibold text-[#0F2442]">PDF corrigé
+      <input type="file" required disabled={busy} accept=".pdf,application/pdf"
+        onChange={e => setFile(e.target.files?.[0] || null)}
+        className="mt-2 block w-full text-xs file:min-h-11 file:rounded-lg file:border-0 file:bg-[#E8F2FA] file:text-[#1F5294]" />
+    </label>
+    <label className="flex items-start gap-2 text-xs text-[#0F2442]">
+      <input type="checkbox" checked={rights} onChange={e => setRights(e.target.checked)} required disabled={busy} />
+      Je confirme disposer des droits nécessaires pour transmettre ce fichier corrigé.
+    </label>
+    <button type="submit" disabled={!file || !rights || busy} className="min-h-11 px-3 text-xs rounded-lg bg-[#1F5294] text-white font-semibold disabled:opacity-50">
+      {busy ? 'Transmission…' : 'Renvoyer pour validation'}
+    </button>
+    {error && <p role="alert" className="text-xs text-[#B91C1C]">{error}</p>}
+  </form>;
+}
 
 interface PersonalDashboardProps {
   user: UserProfile | null;
@@ -57,6 +124,9 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
   const [favorites, setFavorites] = useState<Publication[]>([]);
   const [history, setHistory] = useState<Publication[]>([]);
   const [activeTab, setActiveTab] = useState<'OVERVIEW' | 'FAVORITES' | 'HISTORY' | 'SETTINGS'>('OVERVIEW');
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const requestEpoch = useRef(0);
 
   const [firstName, setFirstName] = useState(user?.firstName || '');
   const [lastName, setLastName] = useState(user?.lastName || '');
@@ -66,19 +136,26 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
 
   const loadData = async () => {
     if (!user) return;
-    const [dashRes, favRes, histRes] = await Promise.all([
-      api.getDashboard(),
-      api.getFavorites(),
-      api.getReadingHistory(),
-    ]);
-    setMetrics(dashRes.metrics);
-    setNotifications(dashRes.notifications);
-    setSubmissions(dashRes.submissions);
-    setFavorites(favRes.items);
-    setHistory(histRes.items);
+    const epoch = ++requestEpoch.current;
+    setLoading(true); setLoadError('');
+    try {
+      const [dashRes, favRes, histRes, subRes] = await Promise.all([
+        api.getDashboard(), api.getFavorites(), api.getReadingHistory(), api.getMySubmissions(),
+      ]);
+      if (epoch !== requestEpoch.current) return;
+      setMetrics(dashRes.metrics);
+      setNotifications(dashRes.notifications);
+      setSubmissions(subRes.items);
+      setFavorites(favRes.items);
+      setHistory(histRes.items);
+    } catch (err) {
+      if (epoch === requestEpoch.current) setLoadError(err instanceof Error ? err.message : 'Impossible de charger votre espace.');
+    } finally { if (epoch === requestEpoch.current) setLoading(false); }
   };
 
   useEffect(() => {
+    ++requestEpoch.current;
+    setHistory([]); setFavorites([]); setSubmissions([]); setNotifications([]);
     if (user) {
       setFirstName(user.firstName);
       setLastName(user.lastName);
@@ -86,6 +163,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
       setFaculty(user.faculty || '');
       loadData();
     }
+    return () => { ++requestEpoch.current; };
   }, [user]);
 
   if (!user) {
@@ -148,12 +226,31 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
         </div>
       </div>
 
+      {loadError && <div role="alert" className="p-4 border border-red-200 bg-red-50 rounded-lg text-sm text-[#B91C1C]">
+        {loadError} <button type="button" onClick={loadData} className="ml-2 underline min-h-11">Réessayer</button>
+      </div>}
+      {loading && <p role="status" className="text-sm text-[#667385]">Chargement de votre espace…</p>}
+      {!loading && !loadError && history[0] && <section aria-label="Reprendre votre dernière lecture" className="bg-[#0F2442] rounded-xl p-5 text-white flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div className="min-w-0">
+          <p className="text-xs font-semibold text-[#BCD6F0] uppercase tracking-wider">Continuer à étudier</p>
+          <h2 className="font-bold text-base break-words mt-1">{history[0].title}</h2>
+          <p className="text-sm text-[#DCEAF7]">Dernière page lue : {history[0].last_page || 1}</p>
+        </div>
+        <button type="button" onClick={() => onOpenReader(history[0].id, history[0].last_page || 1)}
+          className="min-h-11 px-4 rounded-lg bg-white text-[#0F2442] font-bold text-sm inline-flex items-center justify-center gap-2 shrink-0"><Play className="w-4 h-4" />Reprendre</button>
+      </section>}
+      {!loading && !loadError && submissions.some(p => p.status === 'corrections_demandees') && <button type="button"
+        onClick={() => { setActiveTab('OVERVIEW'); requestAnimationFrame(() => document.getElementById('my-submissions')?.scrollIntoView({ block: 'start' })); }}
+        className="w-full min-h-11 p-3 bg-amber-50 border border-amber-200 rounded-lg text-left text-sm text-amber-900 font-semibold">
+        {submissions.filter(p => p.status === 'corrections_demandees').length} dépôt(s) nécessitent votre attention — transmettre les corrections
+      </button>}
+
       {/* Tabular Metric Cards matching Figma */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+      <div className="grid grid-cols-3 gap-2 sm:gap-4">
         <button
           type="button"
           onClick={() => setActiveTab('FAVORITES')}
-          className="bg-white rounded-xl border border-[#E0E5ED] p-5 text-left hover:border-[#1F5294] transition-colors cursor-pointer"
+          className="bg-white rounded-xl border border-[#E0E5ED] p-2.5 sm:p-5 text-left hover:border-[#1F5294] transition-colors cursor-pointer"
         >
           <div className="flex items-center justify-between text-[#667385]">
             <span className="text-xs font-medium">Favoris</span>
@@ -167,7 +264,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
         <button
           type="button"
           onClick={() => setActiveTab('OVERVIEW')}
-          className="bg-white rounded-xl border border-[#E0E5ED] p-5 text-left hover:border-[#1F5294] transition-colors cursor-pointer"
+          className="bg-white rounded-xl border border-[#E0E5ED] p-2.5 sm:p-5 text-left hover:border-[#1F5294] transition-colors cursor-pointer"
         >
           <div className="flex items-center justify-between text-[#667385]">
             <span className="text-xs font-medium">Documents soumis</span>
@@ -182,7 +279,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
         <button
           type="button"
           onClick={() => onNavigate('COMMUNITY')}
-          className="bg-white rounded-xl border border-[#E0E5ED] p-5 text-left hover:border-[#1F5294] transition-colors cursor-pointer"
+          className="bg-white rounded-xl border border-[#E0E5ED] p-2.5 sm:p-5 text-left hover:border-[#1F5294] transition-colors cursor-pointer"
         >
           <div className="flex items-center justify-between text-[#667385]">
             <span className="text-xs font-medium">Discussions</span>
@@ -235,54 +332,31 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
       {activeTab === 'OVERVIEW' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left: My Submitted Documents & Validation Status */}
-          <div className="lg:col-span-7 space-y-4">
+          <div id="my-submissions" className="lg:col-span-7 space-y-4 scroll-mt-20">
             <h2 className="text-base font-bold text-[#0F2442]">
               Suivi de mes travaux déposés
             </h2>
-            {submissions.length === 0 ? (
-              <div className="bg-white rounded-xl border border-[#E0E5ED] p-6 text-xs text-[#667385]">
-                Vous n’avez pas encore déposé de travail académique.
+            {loading ? <p role="status" className="text-xs">Chargement…</p> : submissions.length === 0 ? (
+              <div className="bg-white rounded-xl border border-[#E0E5ED] p-6 text-sm text-[#667385] space-y-2">
+                <p>Vous n’avez pas encore déposé de travail académique.</p>
+                <button type="button" onClick={() => onNavigate('SUBMIT_WORK')} className="min-h-11 text-[#1F5294] font-semibold">Déposer mon premier document</button>
               </div>
             ) : (
               submissions.map((sub) => (
-                <div
-                  key={sub.id}
-                  className="bg-white rounded-xl border border-[#E0E5ED] p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
-                >
-                  <div className="space-y-1">
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="font-semibold text-[#1F5294]">{sub.work_type}</span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        className={`font-semibold ${
-                          sub.status === 'publié'
-                            ? 'text-[#15803D]'
-                            : sub.status === 'rejeté'
-                              ? 'text-[#B91C1C]'
-                              : 'text-[#C78C29]'
-                        }`}
-                      >
-                        {sub.status === 'publié'
-                          ? 'Publié & Indexé'
-                          : sub.status === 'rejeté'
-                            ? 'Correction demandée'
-                            : 'En attente de validation'}
-                      </span>
-                    </div>
-                    <h3 className="text-sm font-bold text-[#0F2442]">{sub.title}</h3>
-                    {sub.rejection_reason && (
-                      <p className="text-xs text-[#B91C1C]">
-                        Motif : {sub.rejection_reason}
-                      </p>
-                    )}
+                <div key={sub.id} className="bg-white rounded-xl border border-[#E0E5ED] p-4 sm:p-5 space-y-3">
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-semibold text-[#1F5294]">{sub.work_type}</span>
+                    <span className={sub.status === 'publié' ? 'text-[#15803D] font-semibold' : sub.status === 'en_attente_validation' ? 'text-amber-800 font-semibold' : 'text-[#B91C1C] font-semibold'}>{publicationStatusLabel(sub.status)}</span>
+                    {Boolean(sub.probably_scanned) && <span className="bg-amber-50 text-amber-900 px-2 py-1 rounded">PDF probablement scanné</span>}
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => onSelectPublication(sub.id)}
-                    className="px-3 py-1.5 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] hover:bg-[#E8F2FA] rounded-lg shrink-0 cursor-pointer"
-                  >
-                    Voir la fiche
-                  </button>
+                  <h3 className="text-sm font-bold text-[#0F2442] break-words">{sub.title}</h3>
+                  {sub.rejection_reason && <p className="text-xs text-[#B91C1C] break-words">Motif : {sub.rejection_reason}</p>}
+                  {sub.status === 'corrections_demandees' && user.permissions.includes('publication.submit') && sub.submitted_by === user.id &&
+                    <CorrectionUpload publicationId={sub.id} onDone={loadData} />}
+                  <div className="flex flex-wrap gap-3 items-start">
+                    <button type="button" onClick={() => onSelectPublication(sub.id)} className="min-h-11 px-3 text-xs font-semibold text-[#0F2442] bg-[#F5F7FA] rounded-lg">Voir la fiche</button>
+                  </div>
+                  <DecisionHistory key={sub.updated_at} publicationId={sub.id} />
                 </div>
               ))
             )}
@@ -328,6 +402,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
                 </button>
               </div>
               <div className="space-y-3">
+                {notifications.length === 0 && <p className="text-sm text-[#667385]">Vous êtes à jour.</p>}
                 {notifications.map((n) => (
                   <div
                     key={n.id}
@@ -350,14 +425,15 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
       {activeTab === 'FAVORITES' && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {favorites.length === 0 ? (
-            <div className="col-span-2 bg-white rounded-xl border border-[#E0E5ED] p-8 text-center text-xs text-[#667385]">
-              Aucun travail dans vos favoris pour le moment.
+            <div className="md:col-span-2 bg-white rounded-xl border border-[#E0E5ED] p-8 text-center text-xs text-[#667385]">
+              <p>Aucun travail dans vos favoris pour le moment.</p>
+              <button type="button" onClick={() => onNavigate('LIBRARY')} className="min-h-11 font-semibold text-[#1F5294]">Explorer la bibliothèque</button>
             </div>
           ) : (
             favorites.map((pub) => (
               <div
                 key={pub.id}
-                className="bg-white rounded-xl border border-[#E0E5ED] p-5 flex items-center justify-between gap-4"
+                className="bg-white rounded-xl border border-[#E0E5ED] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
                 <div>
                   <p className="text-xs text-[#1F5294] font-semibold">{pub.work_type}</p>
@@ -367,7 +443,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => onSelectPublication(pub.id)}
-                  className="px-3.5 py-2 text-xs font-semibold text-white bg-[#1F5294] rounded-lg shrink-0 cursor-pointer"
+                  className="min-h-11 px-3.5 py-2 text-xs font-semibold text-white bg-[#1F5294] rounded-lg shrink-0 cursor-pointer"
                 >
                   Consulter
                 </button>
@@ -381,13 +457,14 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
         <div className="space-y-3">
           {history.length === 0 ? (
             <div className="bg-white rounded-xl border border-[#E0E5ED] p-8 text-center text-xs text-[#667385]">
-              Aucune lecture enregistrée.
+              <p>Aucune lecture enregistrée.</p>
+              <button type="button" onClick={() => onNavigate('LIBRARY')} className="min-h-11 font-semibold text-[#1F5294]">Trouver un document à lire</button>
             </div>
           ) : (
             history.map((pub) => (
               <div
                 key={pub.id}
-                className="bg-white rounded-xl border border-[#E0E5ED] p-5 flex items-center justify-between gap-4"
+                className="bg-white rounded-xl border border-[#E0E5ED] p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
                 <div>
                   <h3 className="text-sm font-bold text-[#0F2442]">{pub.title}</h3>
@@ -401,7 +478,7 @@ export const PersonalDashboardView: React.FC<PersonalDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => onOpenReader(pub.id, pub.last_page || 1)}
-                  className="px-4 py-2 text-xs font-semibold text-white bg-[#1F5294] rounded-lg cursor-pointer"
+                  className="min-h-11 px-4 py-2 text-xs font-semibold text-white bg-[#1F5294] rounded-lg cursor-pointer"
                 >
                   Reprendre la lecture
                 </button>
@@ -529,6 +606,9 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
   const [editingPub, setEditingPub] = useState<Publication | null>(null);
   const [rejectingPubId, setRejectingPubId] = useState<string | null>(null);
   const [rejectReason, setRejectReason] = useState('');
+  const [decisionAction, setDecisionAction] = useState<'CORRECTIONS' | 'REJECT'>('CORRECTIONS');
+  const [decisionError, setDecisionError] = useState('');
+  const [decisionBusy, setDecisionBusy] = useState(false);
 
   // Report resolution state
   const [decisionNoteByReport, setDecisionNoteByReport] = useState<Record<string, string>>({});
@@ -537,10 +617,10 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
   const [newCatKind, setNewCatKind] = useState('FACULTY');
   const [newCatName, setNewCatName] = useState('');
 
-  // AI Settings state (Gemini Flash default + OpenAI / Anthropic / Custom)
+  // AI Settings state (OpenAI default + Anthropic / Custom)
   const [aiSettings, setAiSettings] = useState<AISettingsView | null>(null);
-  const [aiProvider, setAiProvider] = useState<'GEMINI' | 'OPENAI' | 'ANTHROPIC' | 'CUSTOM'>('GEMINI');
-  const [aiModel, setAiModel] = useState('gemini-flash-latest');
+  const [aiProvider, setAiProvider] = useState<'OPENAI' | 'ANTHROPIC' | 'CUSTOM'>('OPENAI');
+  const [aiModel, setAiModel] = useState('gpt-6-luna');
   const [aiBaseUrl, setAiBaseUrl] = useState('');
   const [aiTimeout, setAiTimeout] = useState(60);
   const [aiStatusMessage, setAiStatusMessage] = useState<string | null>(null);
@@ -641,19 +721,23 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
   }
 
   const handleApprovePublication = async (pubId: string) => {
-    await api.approvePublication(pubId);
-    await loadModerationData();
-    onCatalogChanged();
+    setDecisionError('');
+    try { await api.approvePublication(pubId); await loadModerationData(); onCatalogChanged(); }
+    catch (err) { setDecisionError(err instanceof Error ? err.message : 'Validation impossible.'); }
   };
 
   const handleRejectPublication = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!rejectingPubId || !rejectReason.trim()) return;
-    await api.rejectPublication(rejectingPubId, rejectReason.trim());
-    setRejectingPubId(null);
-    setRejectReason('');
-    await loadModerationData();
-    onCatalogChanged();
+    if (decisionBusy) return;
+    setDecisionBusy(true); setDecisionError('');
+    try {
+      if (decisionAction === 'CORRECTIONS') await api.requestPublicationCorrections(rejectingPubId, rejectReason.trim());
+      else await api.rejectPublication(rejectingPubId, rejectReason.trim());
+      setRejectingPubId(null); setRejectReason('');
+      await loadModerationData(); onCatalogChanged();
+    } catch (err) { setDecisionError(err instanceof Error ? err.message : 'Décision impossible.'); }
+    finally { setDecisionBusy(false); }
   };
 
   const handleSaveEditedMetadata = async (e: React.FormEvent) => {
@@ -684,10 +768,11 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
   const handleSaveAISettings = async (e: React.FormEvent) => {
     e.preventDefault();
     setAiStatusMessage(null);
+    try {
     const updated = await api.updateAISettings({
       provider: aiProvider,
       model: aiModel,
-      baseUrl: aiBaseUrl,
+      baseUrl: aiProvider === 'CUSTOM' ? aiBaseUrl : undefined,
       timeoutSeconds: aiTimeout,
     });
     setAiSettings(updated);
@@ -695,6 +780,7 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
       `Configuration enregistrée à chaud (${updated.provider} · ${updated.model}) sans redéploiement.`
     );
     await loadModerationData();
+    } catch (err) { setAiStatusMessage(err instanceof Error ? err.message : 'Enregistrement impossible.'); }
   };
 
   const handleTestAIConnection = async () => {
@@ -705,6 +791,8 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
       setAiStatusMessage(
         `${res.ok ? 'Succès' : 'Échec'} : ${res.message}`
       );
+    } catch (err) {
+      setAiStatusMessage(err instanceof Error ? err.message : 'Test impossible.');
     } finally {
       setTestingAi(false);
     }
@@ -922,7 +1010,7 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
               }`}
             >
               <Cpu className="w-3.5 h-3.5" />
-              IA ({aiSettings?.provider || 'GEMINI'}) & Stockage Cloudflare R2
+              IA ({aiSettings?.provider || 'OPENAI'}) & Stockage Cloudflare R2
             </button>
             <button
               type="button"
@@ -967,6 +1055,8 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
       {/* TAB 1: PUBLICATIONS VALIDATION QUEUE */}
       {activeTab === 'PUBLICATIONS' && (
         <div className="space-y-4">
+          {decisionError && !rejectingPubId && <p role="alert" className="text-sm text-[#B91C1C]">{decisionError}</p>}
+          {publications.length === 0 && <p className="p-5 bg-white rounded-lg text-sm text-[#667385]">Aucun dépôt à examiner.</p>}
           {publications.map((pub) => (
             <div
               key={pub.id}
@@ -985,18 +1075,17 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
                           : 'text-[#B91C1C]'
                     }`}
                   >
-                    {pub.status === 'en_attente_validation'
-                      ? 'En attente de validation'
-                      : pub.status === 'publié'
-                        ? 'Publié'
-                        : 'Rejeté'}
+                    {publicationStatusLabel(pub.status)}
                   </span>
                   <span aria-hidden="true">·</span>
                   <span className="text-[#667385] font-tabular">
-                    {pub.page_count || 1} page(s) extraite(s)
+                    {pub.page_count ?? 0} page(s) indexée(s)
                   </span>
                 </div>
-                <h3 className="text-base font-bold text-[#0F2442]">{pub.title}</h3>
+                {Boolean(pub.probably_scanned) && <p className="text-xs text-amber-900 bg-amber-50 rounded px-2 py-1">PDF probablement scanné : vérifier le PDF original (pas de certitude OCR).</p>}
+                <h3 className="text-base font-bold text-[#0F2442] break-words">{pub.title}</h3>
+                {pub.rejection_reason && <p className="text-xs text-[#B91C1C] break-words">Motif : {pub.rejection_reason}</p>}
+                <DecisionHistory key={pub.updated_at} publicationId={pub.id} />
                 <p className="text-xs text-[#667385]">
                   Auteur : <strong className="text-[#0F2442]">{pub.author_name || 'Non renseigné'}</strong>
                   {' · '}
@@ -1021,7 +1110,7 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
                 >
                   Corriger métadonnées
                 </button>
-                {pub.status !== 'publié' && (
+                {pub.status === 'en_attente_validation' && (
                   <button
                     type="button"
                     onClick={() => handleApprovePublication(pub.id)}
@@ -1031,10 +1120,14 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
                     Approuver & Publier
                   </button>
                 )}
-                {pub.status !== 'rejeté' && (
+                {pub.status === 'en_attente_validation' && (
+                  <button type="button" onClick={() => { setDecisionAction('CORRECTIONS'); setRejectingPubId(pub.id); setRejectReason(''); setDecisionError(''); }}
+                    className="min-h-11 px-3.5 text-xs font-semibold text-amber-900 bg-amber-50 rounded-lg">Demander des corrections</button>
+                )}
+                {(pub.status === 'en_attente_validation' || pub.status === 'publié') && (
                   <button
                     type="button"
-                    onClick={() => setRejectingPubId(pub.id)}
+                    onClick={() => { setDecisionAction('REJECT'); setRejectingPubId(pub.id); setRejectReason(''); setDecisionError(''); }}
                     className="px-3 py-2 text-xs font-semibold text-[#B91C1C] bg-red-50 hover:bg-red-100 rounded-lg inline-flex items-center gap-1 cursor-pointer"
                   >
                     <XCircle className="w-3.5 h-3.5" />
@@ -1100,7 +1193,7 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
         </div>
       )}
 
-      {/* TAB 3: DYNAMIC AI PROVIDER SETTINGS (GEMINI FLASH DEFAULT + OPENAI / ANTHROPIC / CUSTOM) */}
+      {/* TAB 3: DYNAMIC AI PROVIDER SETTINGS (OPENAI DEFAULT + ANTHROPIC / CUSTOM) */}
       {activeTab === 'AI_SETTINGS' && isAdmin && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           <form
@@ -1112,7 +1205,7 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
                 Fournisseur IA & Modèle (Configurable sans redéploiement)
               </h2>
               <p className="text-xs text-[#667385] mt-1">
-                Par défaut, <strong>Gemini Flash</strong> est activé pour offrir le meilleur compromis rapidité / faible consommation de tokens.
+                Par défaut, <strong>GPT-6 Luna</strong> est le modèle par défaut. La clé OpenAI est configurée dans les secrets serveur.
               </p>
             </div>
 
@@ -1131,18 +1224,16 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
                 onChange={(e) => {
                   const next = e.target.value as typeof aiProvider;
                   setAiProvider(next);
-                  if (next === 'GEMINI') setAiModel('gemini-flash-latest');
-                  else if (next === 'OPENAI') setAiModel('gpt-4o-mini');
+                  setAiBaseUrl('');
+                  if (next === 'OPENAI') setAiModel('gpt-6-luna');
                   else if (next === 'ANTHROPIC') setAiModel('claude-3-5-haiku-latest');
+                  else setAiModel('');
                 }}
                 className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#E0E5ED] bg-white"
               >
-                <option value="GEMINI">
-                  GEMINI — Google Gemini Flash (Recommandé · Économe en tokens)
-                </option>
                 <option value="OPENAI">OPENAI — OpenAI API</option>
                 <option value="ANTHROPIC">ANTHROPIC — Claude API</option>
-                <option value="CUSTOM">CUSTOM — Endpoint compatible personnalisé</option>
+                <option value="CUSTOM">CUSTOM — Endpoint approuvé côté serveur</option>
               </select>
             </div>
 
@@ -1173,16 +1264,16 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
               </div>
             </div>
 
-            {aiProvider !== 'GEMINI' && (
+            {aiProvider === 'CUSTOM' && (
               <div>
                 <label className="block text-xs font-semibold text-[#0F2442] mb-1">
-                  URL de base de l’endpoint (optionnelle)
+                  URL HTTPS de l’endpoint approuvé
                 </label>
                 <input
                   type="text"
                   value={aiBaseUrl}
                   onChange={(e) => setAiBaseUrl(e.target.value)}
-                  placeholder="Ex. https://api.openai.com/v1"
+                  placeholder="URL autorisée par AI_CUSTOM_BASE_URL"
                   className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-[#E0E5ED]"
                 />
               </div>
@@ -1228,6 +1319,7 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
               <p>
                 Dernière modification : {aiSettings?.updatedBy || 'Système'}
               </p>
+              {aiSettings?.usage && <p>Consommation enregistrée : {aiSettings.usage.totalTokens.toLocaleString('fr-FR')} tokens · {aiSettings.usage.totalCalls} appels.</p>}
             </div>
           </aside>
 
@@ -1746,19 +1838,22 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
             className="bg-white rounded-2xl border border-[#E0E5ED] max-w-md w-full p-6 space-y-4"
           >
             <h3 className="text-base font-bold text-[#0F2442]">
-              Motif obligatoire de rejet
+              {decisionAction === 'CORRECTIONS' ? 'Motif obligatoire des corrections demandées' : 'Motif obligatoire de rejet'}
             </h3>
             <textarea
               rows={3}
               required
               value={rejectReason}
               onChange={(e) => setRejectReason(e.target.value)}
-              placeholder="Indiquez à l’auteur les corrections attendues sur ce document…"
+              maxLength={2000}
+              placeholder={decisionAction === 'CORRECTIONS' ? 'Indiquez à l’auteur les corrections attendues…' : 'Précisez la raison du rejet…'}
               className="w-full px-3 py-2 text-xs rounded-lg border border-[#E0E5ED]"
             />
+            {decisionError && <p role="alert" className="text-xs text-[#B91C1C]">{decisionError}</p>}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
+                disabled={decisionBusy}
                 onClick={() => setRejectingPubId(null)}
                 className="px-4 py-2 text-xs text-[#667385] cursor-pointer"
               >
@@ -1766,9 +1861,10 @@ export const ModerationAndAdminView: React.FC<ModerationAndAdminViewProps> = ({
               </button>
               <button
                 type="submit"
-                className="px-4 py-2 text-xs font-semibold text-white bg-[#B91C1C] rounded-lg cursor-pointer"
+                disabled={decisionBusy}
+                className="min-h-11 px-4 py-2 text-xs font-semibold text-white bg-[#B91C1C] rounded-lg cursor-pointer disabled:opacity-50"
               >
-                Confirmer le rejet
+                {decisionBusy ? 'Transmission…' : decisionAction === 'CORRECTIONS' ? 'Demander les corrections' : 'Confirmer le rejet'}
               </button>
             </div>
           </form>

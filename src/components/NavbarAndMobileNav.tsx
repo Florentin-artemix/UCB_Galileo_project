@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   BookOpen,
   MessageSquareText,
@@ -17,6 +17,7 @@ interface NavbarProps {
   currentView: AppView;
   onNavigate: (view: AppView) => void;
   user: UserProfile | null;
+  demoMode?: boolean;
   onDemoSwitch: (demoUserId: string) => Promise<void>;
   onLogout: () => void;
 }
@@ -50,7 +51,7 @@ const DEMO_PERSONAS = [
     id: 'user-admin',
     name: 'Sarah N.',
     roleLabel: 'Administratrice GALILEO',
-    desc: 'Gère utilisateurs, rôles, catégories, fournisseur IA (Gemini Flash) et audits.',
+    desc: 'Gère utilisateurs, rôles, catégories, fournisseur IA et audits.',
   },
 ];
 
@@ -58,16 +59,21 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
   currentView,
   onNavigate,
   user,
+  demoMode = false,
   onDemoSwitch,
   onLogout,
 }) => {
   const [personaModalOpen, setPersonaModalOpen] = useState(false);
   const [switchingId, setSwitchingId] = useState<string | null>(null);
+  const accountTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const modalCloseRef = useRef<HTMLButtonElement | null>(null);
+  const modalWasOpen = useRef(false);
 
   const isStaff =
     user?.roles.includes('MODERATOR') || user?.roles.includes('ADMIN');
 
   const handleSelectPersona = async (id: string) => {
+    if (!demoMode) return;
     setSwitchingId(id);
     try {
       await onDemoSwitch(id);
@@ -79,6 +85,29 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
       setSwitchingId(null);
     }
   };
+
+  useEffect(() => {
+    if (!personaModalOpen) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setPersonaModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    const frame = window.requestAnimationFrame(() => modalCloseRef.current?.focus());
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.cancelAnimationFrame(frame);
+    };
+  }, [personaModalOpen]);
+
+  useEffect(() => {
+    if (!personaModalOpen && modalWasOpen.current) {
+      accountTriggerRef.current?.focus({ preventScroll: true });
+    }
+    modalWasOpen.current = personaModalOpen;
+  }, [personaModalOpen]);
 
   return (
     <>
@@ -158,10 +187,17 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
         <div className="flex items-center shrink-0">
           <button
             type="button"
-            onClick={() => setPersonaModalOpen(true)}
-            className="px-4 py-2 text-xs sm:text-sm font-medium text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-[40px]"
+            ref={accountTriggerRef}
+            onClick={() => {
+              if (!user && !demoMode) {
+                onNavigate('LOGIN');
+                return;
+              }
+              setPersonaModalOpen(true);
+            }}
+            className="px-4 py-2 text-xs sm:text-sm font-medium text-white bg-[#1F5294] hover:bg-[#19385E] rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer min-h-11 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#1F5294]"
           >
-            {user ? `${user.firstName} ${user.lastName} · ${user.roles.includes('ADMIN') ? 'Admin' : user.roles.includes('MODERATOR') ? 'Modérateur' : user.planCode}` : 'Connexion / Rôles'}
+            {user ? `${user.firstName} ${user.lastName} · ${user.roles.includes('ADMIN') ? 'Admin' : user.roles.includes('MODERATOR') ? 'Modérateur' : user.planCode}` : 'Se connecter'}
           </button>
         </div>
       </header>
@@ -240,22 +276,35 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
       </nav>
 
       {/* ACCOUNT & ROLE SWITCHER MODAL */}
-      {personaModalOpen && (
-        <div className="fixed inset-0 z-50 bg-[#0F2442]/50 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-[#E0E5ED] shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
+      {personaModalOpen && (user || demoMode) && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0F2442]/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setPersonaModalOpen(false);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="account-dialog-title"
+            className="bg-white rounded-2xl border border-[#E0E5ED] shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto"
+          >
             <div className="flex items-center justify-between pb-4 border-b border-[#E0E5ED]">
               <div>
-                <h2 className="text-lg font-bold text-[#0F2442]">
-                  Espace Compte & Parcours par Rôle
+                <h2 id="account-dialog-title" className="text-lg font-bold text-[#0F2442]">
+                  {demoMode ? 'Espace compte et profils de démonstration' : 'Espace compte'}
                 </h2>
                 <p className="text-xs text-[#667385] mt-0.5">
-                  Naviguez vers votre espace ou basculez entre les 5 profils de démonstration Figma.
+                  {demoMode
+                    ? 'Naviguez vers votre espace ou basculez entre les profils de démonstration.'
+                    : 'Gérez votre compte et ouvrez votre espace personnel.'}
                 </p>
               </div>
               <button
                 type="button"
+                ref={modalCloseRef}
                 onClick={() => setPersonaModalOpen(false)}
-                className="p-2 text-[#667385] hover:text-[#0F2442] rounded-lg cursor-pointer"
+                className="min-h-11 min-w-11 p-2 text-[#667385] hover:text-[#0F2442] rounded-lg cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1F5294]"
                 aria-label="Fermer"
               >
                 <X className="w-5 h-5" />
@@ -347,46 +396,47 @@ export const NavbarAndMobileNav: React.FC<NavbarProps> = ({
               )}
             </div>
 
-            {/* 5 Prototype Starting Roles from Figma Specification */}
-            <div className="pt-4">
-              <p className="text-xs font-semibold uppercase tracking-wider text-[#667385] mb-3">
-                Basculement rapide — Profils de test (Cahier & Figma)
-              </p>
-              <div className="space-y-2">
-                {DEMO_PERSONAS.map((p) => {
-                  const isActive =
-                    (p.id === 'VISITOR' && !user) || (user && user.id === p.id);
-                  return (
-                    <button
-                      key={p.id}
-                      type="button"
-                      disabled={switchingId === p.id}
-                      onClick={() => handleSelectPersona(p.id)}
-                      className={`w-full text-left p-3.5 rounded-xl border transition-colors flex items-start justify-between gap-3 cursor-pointer ${
-                        isActive
-                          ? 'bg-[#E8F2FA] border-[#1F5294]'
-                          : 'bg-white border-[#E0E5ED] hover:bg-[#F5F7FA]'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <span className="text-sm font-semibold text-[#0F2442]">
-                            {p.name}
-                          </span>
-                          <span className="text-xs text-[#667385]">
-                            · {p.roleLabel}
-                          </span>
+            {demoMode && (
+              <div className="pt-4">
+                <p className="text-xs font-semibold uppercase tracking-wider text-[#667385] mb-3">
+                  Basculement rapide — Profils de test
+                </p>
+                <div className="space-y-2">
+                  {DEMO_PERSONAS.map((p) => {
+                    const isActive =
+                      (p.id === 'VISITOR' && !user) || (user && user.id === p.id);
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        disabled={switchingId === p.id}
+                        onClick={() => handleSelectPersona(p.id)}
+                        className={`w-full text-left p-3.5 rounded-xl border transition-colors flex items-start justify-between gap-3 cursor-pointer focus-visible:outline-2 focus-visible:outline-[#1F5294] ${
+                          isActive
+                            ? 'bg-[#E8F2FA] border-[#1F5294]'
+                            : 'bg-white border-[#E0E5ED] hover:bg-[#F5F7FA]'
+                        }`}
+                      >
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-sm font-semibold text-[#0F2442]">
+                              {p.name}
+                            </span>
+                            <span className="text-xs text-[#667385]">
+                              · {p.roleLabel}
+                            </span>
+                          </div>
+                          <p className="text-xs text-[#667385] mt-1">{p.desc}</p>
                         </div>
-                        <p className="text-xs text-[#667385] mt-1">{p.desc}</p>
-                      </div>
-                      {isActive && (
-                        <Check className="w-4 h-4 text-[#1F5294] shrink-0 mt-1" />
-                      )}
-                    </button>
-                  );
-                })}
+                        {isActive && (
+                          <Check className="w-4 h-4 text-[#1F5294] shrink-0 mt-1" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </div>
+            )}
           </div>
         </div>
       )}
